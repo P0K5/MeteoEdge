@@ -43,10 +43,9 @@ installed from before issue #1550.
 
 ### Host safety net: `MemoryMax`/`Nice` caps (issue #1550)
 
-Five heavy, timer-driven batch units — `meteoedge-archive.service`,
+Four heavy, timer-driven batch units — `meteoedge-archive.service`,
 `meteoedge-capture-forecasts.service`, `meteoedge-resolve-outcomes.service`,
-`meteoedge-health-report.service`, and `meteoedge-settle.service` — now set
-`MemoryMax` and `Nice=10`:
+and `meteoedge-health-report.service` — now set `MemoryMax` and `Nice=10`:
 
 | Unit | `MemoryMax` |
 |---|---|
@@ -54,32 +53,34 @@ Five heavy, timer-driven batch units — `meteoedge-archive.service`,
 | `meteoedge-capture-forecasts.service` | `4G` |
 | `meteoedge-resolve-outcomes.service` | `4G` |
 | `meteoedge-health-report.service` | `3G` |
-| `meteoedge-settle.service` | `3G` |
 
-**Why:** a buggy or data-growth-driven runaway in any one of these batch
-jobs now gets OOM-killed by the cgroup on its own (that job fails, visible in
-`systemctl status`/the health report's restart count) instead of exhausting
-all 15 GB of host RAM and freezing everything, including the live trading
-bot — the exact failure mode issue #1550 was filed for (originally observed
-on `meteoedge-prob-cap-report.service`, since retired; see the row above).
+**`meteoedge-settle.service` is deliberately NOT capped by this change**,
+unlike the original issue's step-2 list. It is trading-critical (writes
+settlement rows), and AI/DeepSeek PR review on #1551 blocked an unmeasured
+cap on it as a settlement-integrity risk (an OOM-kill mid-run could leave
+partial settlement state) — see the follow-up issue linked from #1550 to
+measure its real peak and apply a cap there once measured.
+
+**Why cap the other four:** a buggy or data-growth-driven runaway in any one
+of these batch jobs now gets OOM-killed by the cgroup on its own (that job
+fails, visible in `systemctl status`/the health report's restart count)
+instead of exhausting all 15 GB of host RAM and freezing everything,
+including the live trading bot — the exact failure mode issue #1550 was
+filed for (originally observed on `meteoedge-prob-cap-report.service`, since
+retired; see the row above).
 
 **`meteoedge.service` (the live trading bot) is deliberately never capped**
 — it is the one process that must not be killed under memory pressure.
 
-**Measurement caveat.** The archive/capture-forecasts/resolve-outcomes
-figures (4G) and health-report figure (3G) reuse the PM's own
-originally-specified values from issue #1550 (roughly 2x the ~10 min/~7.5 min
-CPU "normal day" runs the issue's own evidence table describes for the
-batch-job class in general); `meteoedge-settle.service`'s 3G is a reasoned
-estimate (settle.py's per-run data window is bounded by
-`SETTLE_LOOKBACK_DAYS=14`, lighter than the full-archive jobs) rather than an
-independently measured number. None of these were confirmed against a real
-run's `systemctl show <unit> -p MemoryPeak` or journald "memory peak" line —
-this development environment has no access to the production host or to
-systemd at all (Windows, no WSL distro with systemd). **Operator action
-item:** after deploying, check `systemctl show <unit> -p MemoryPeak` (or the
-journald "Consumed … memory peak" line) for each of the five units after
-their first real run under the new caps, and tighten/loosen the cap if the
+**Measurement caveat.** The archive/capture-forecasts/resolve-outcomes (4G)
+and health-report (3G) figures reuse the PM's own originally-specified
+values from issue #1550's first version, not numbers freshly re-measured
+this session — this development environment has no access to the
+production host or to systemd at all (Windows, no WSL distro with systemd),
+so `systemctl show <unit> -p MemoryPeak` / journald's "memory peak" line
+could not be read locally. **Operator action item:** after deploying, check
+`systemctl show <unit> -p MemoryPeak` for each of the four units after their
+first real run under the new caps, and tighten/loosen the cap if the
 measured peak isn't comfortably (~2x) below it.
 
 ### Systemd Units
@@ -280,8 +281,6 @@ WorkingDirectory=/home/p0k5/MeteoEdge
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/home/p0k5/MeteoEdge/.env
 ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u -m src.scripts.settle
-MemoryMax=3G
-Nice=10
 StandardOutput=append:/home/p0k5/MeteoEdge/logs/settle.log
 StandardError=append:/home/p0k5/MeteoEdge/logs/settle.log
 ```
