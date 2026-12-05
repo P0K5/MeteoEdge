@@ -2218,6 +2218,98 @@ class Database:
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
+    def fav_pilot_decision_counts(self, decided_date: "str | None" = None) -> "dict[str, int]":
+        """``{"entered": n, "skipped": n}`` -- issue #1555's health-report
+        section. *decided_date* (``YYYY-MM-DD``) restricts to that UTC day
+        (exact match, same convention as ``fav_pilot_entries_count_day``);
+        ``None`` means all-time."""
+        with self._lock:
+            if decided_date is not None:
+                cur = self._conn.execute(
+                    "SELECT decision, COUNT(*) FROM fav_pilot_orders "
+                    "WHERE substr(decided_at,1,10)=? GROUP BY decision",
+                    (decided_date,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT decision, COUNT(*) FROM fav_pilot_orders GROUP BY decision"
+                )
+            return dict(cur.fetchall())
+
+    def fav_pilot_skip_reason_counts(self, decided_date: "str | None" = None) -> "dict[str, int]":
+        """``{skip_reason: n, ...}`` over ``decision='skipped'`` rows --
+        issue #1555's health-report section. Same *decided_date* convention
+        as ``fav_pilot_decision_counts``."""
+        with self._lock:
+            if decided_date is not None:
+                cur = self._conn.execute(
+                    "SELECT skip_reason, COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='skipped' AND substr(decided_at,1,10)=? GROUP BY skip_reason",
+                    (decided_date,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT skip_reason, COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='skipped' GROUP BY skip_reason"
+                )
+            return dict(cur.fetchall())
+
+    def fav_pilot_live_entered_rows(self) -> "list[dict]":
+        """``status``/``quoted_ask_cents``/``avg_fill_price_cents`` for
+        every ``mode='live'`` entered row -- issue #1555's "Fill quality
+        (live)" bullet. Empty until #1554 starts writing live rows."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT status, quoted_ask_cents, avg_fill_price_cents FROM fav_pilot_orders "
+                "WHERE mode='live' AND decision='entered'"
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def fav_pilot_settled_rows(self, mode: str) -> "list[dict]":
+        """``pnl_usd``/``stake_usd``/``station``/``market_date`` for every
+        settled ``entered`` row in *mode* -- issue #1555's "Money" bullet
+        (realized PnL, mean ROI/entry, clustered CI, computed per mode)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT pnl_usd, stake_usd, station, market_date FROM fav_pilot_orders "
+                "WHERE decision='entered' AND mode=? AND settled_at IS NOT NULL",
+                (mode,),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def fav_pilot_realized_pnl_on(self, mode: str, settled_date: str) -> float:
+        """Sum of ``pnl_usd`` for *mode* rows settled on *settled_date*
+        (``YYYY-MM-DD``, UTC) -- issue #1555's "today's realized PnL vs
+        FAV_PILOT_DAILY_LOSS_LIMIT_USD" bullet."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COALESCE(SUM(pnl_usd), 0) FROM fav_pilot_orders "
+                "WHERE mode=? AND settled_at IS NOT NULL AND substr(settled_at,1,10)=?",
+                (mode, settled_date),
+            )
+            return float(cur.fetchone()[0])
+
+    def fav_pilot_last_n_days_summary(self, since_iso: str) -> "tuple[int, int, float]":
+        """``(entered, filled, pnl_usd)`` for ``decided_at >= since_iso`` --
+        issue #1555's "Last 7 days" bullet. ``filled`` counts rows whose
+        ``status`` reflects an actual (paper or live) position, as opposed
+        to a skip."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COUNT(*), "
+                "SUM(CASE WHEN status IN ('paper','filled','partial') THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(pnl_usd), 0) "
+                "FROM fav_pilot_orders WHERE decision='entered' AND decided_at>=?",
+                (since_iso,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return (0, 0, 0.0)
+            entered, filled, pnl = row
+            return (entered, filled or 0, pnl)
+
     def fav_pilot_settle_order(
         self,
         row_id: int,

@@ -498,17 +498,18 @@ def compute_h4_benchmark(
     }
 
 
-def _clustered_roi_summary(rows: "list[tuple]", n_resamples: int = 2000) -> dict:
-    """``rows`` is ``[(pnl_usd, stake_usd, station, market_date), ...]`` --
-    one per settled pilot entry. Builds the ``{"roi", "cluster_key"}`` shape
+def _clustered_roi_summary(rows: "list[dict]", n_resamples: int = 2000) -> dict:
+    """*rows* is ``db.fav_pilot_settled_rows()``'s own shape -- one dict per
+    settled pilot entry, keys ``pnl_usd``/``stake_usd``/``station``/
+    ``market_date``. Builds the ``{"roi", "cluster_key"}`` shape
     ``clustered_bootstrap`` expects (key ``(station, market_date)``, per
     issue #1555's own "Money" bullet) and returns its result plus
     ``realized_pnl_usd``."""
-    realized_pnl_usd = sum(pnl for pnl, _stake, _station, _date in rows if pnl is not None)
+    realized_pnl_usd = sum(r["pnl_usd"] for r in rows if r["pnl_usd"] is not None)
     boot_rows = [
-        {"roi": pnl / stake, "cluster_key": (station, mkt_date)}
-        for pnl, stake, station, mkt_date in rows
-        if pnl is not None and stake
+        {"roi": r["pnl_usd"] / r["stake_usd"], "cluster_key": (r["station"], r["market_date"])}
+        for r in rows
+        if r["pnl_usd"] is not None and r["stake_usd"]
     ]
     boot = clustered_bootstrap(boot_rows, n_resamples=n_resamples)
     boot["realized_pnl_usd"] = realized_pnl_usd
@@ -516,11 +517,7 @@ def _clustered_roi_summary(rows: "list[tuple]", n_resamples: int = 2000) -> dict
 
 
 def _build_money_lines(db, mode: str) -> "list[str]":
-    rows = db._conn.execute(
-        "SELECT pnl_usd, stake_usd, station, market_date FROM fav_pilot_orders "
-        "WHERE decision='entered' AND mode=? AND settled_at IS NOT NULL",
-        (mode,),
-    ).fetchall()
+    rows = db.fav_pilot_settled_rows(mode)
     if not rows:
         return [f"    {mode}: no settled entries yet"]
 
@@ -537,10 +534,7 @@ def _build_money_lines(db, mode: str) -> "list[str]":
 
 
 def _build_live_fill_quality_lines(db) -> "list[str]":
-    rows = db._conn.execute(
-        "SELECT status, quoted_ask_cents, avg_fill_price_cents FROM fav_pilot_orders "
-        "WHERE mode='live' AND decision='entered'"
-    ).fetchall()
+    rows = db.fav_pilot_live_entered_rows()
     if not rows:
         # #1554 (live execution) hasn't shipped -- FAV_PILOT_MODE=live
         # writes zero rows today (this module's own docstring), so there is
@@ -548,13 +542,14 @@ def _build_live_fill_quality_lines(db) -> "list[str]":
         return ["    (n/a -- live execution ships in #1554, no live fills yet)"]
 
     n_live = len(rows)
-    status_counts = Counter(status for status, _q, _a in rows)
+    status_counts = Counter(r["status"] for r in rows)
     fill_rate = (status_counts.get("filled", 0) + status_counts.get("partial", 0)) / n_live
 
     slippages = [
-        avg_fill - quoted
-        for status, quoted, avg_fill in rows
-        if status in ("filled", "partial") and avg_fill is not None and quoted is not None
+        r["avg_fill_price_cents"] - r["quoted_ask_cents"]
+        for r in rows
+        if r["status"] in ("filled", "partial")
+        and r["avg_fill_price_cents"] is not None and r["quoted_ask_cents"] is not None
     ]
     lines = [f"    Fill rate: {_fmt_pct(fill_rate)} ({n_live} live entries)"]
     if slippages:
@@ -597,23 +592,13 @@ def section(db, today) -> "tuple[list[str], dict]":
         lines.append(f"  Mode: {mode} (since {mode_changed_at}); kill switch: {kill_switch_line}")
 
         # Decided / entered / skipped -- today and all-time, skip_reason breakdown.
-        for label, where, params in (
-            ("Today", "WHERE substr(decided_at,1,10)=?", (today_str,)),
-            ("All-time", "", ()),
-        ):
-            decision_counts = dict(db._conn.execute(
-                f"SELECT decision, COUNT(*) FROM fav_pilot_orders {where} GROUP BY decision",
-                params,
-            ).fetchall())
+        for label, decided_date in (("Today", today_str), ("All-time", None)):
+            decision_counts = db.fav_pilot_decision_counts(decided_date)
             decided = sum(decision_counts.values())
             entered = decision_counts.get("entered", 0)
             skipped = decision_counts.get("skipped", 0)
-            skip_where = (where + " AND decision='skipped'") if where else "WHERE decision='skipped'"
-            skip_breakdown = db._conn.execute(
-                f"SELECT skip_reason, COUNT(*) FROM fav_pilot_orders {skip_where} GROUP BY skip_reason",
-                params,
-            ).fetchall()
-            breakdown_str = ", ".join(f"{reason}={cnt}" for reason, cnt in skip_breakdown) or "none"
+            skip_breakdown = db.fav_pilot_skip_reason_counts(decided_date)
+            breakdown_str = ", ".join(f"{reason}={cnt}" for reason, cnt in skip_breakdown.items()) or "none"
             lines.append(
                 f"  {label}: decided={decided} entered={entered} skipped={skipped} "
                 f"(skip reasons: {breakdown_str})"
@@ -634,12 +619,7 @@ def section(db, today) -> "tuple[list[str], dict]":
             daily_loss_limit = float(
                 live.get("FAV_PILOT_DAILY_LOSS_LIMIT_USD", CONFIG_DEFAULTS["FAV_PILOT_DAILY_LOSS_LIMIT_USD"])
             )
-            today_pnl_row = db._conn.execute(
-                "SELECT COALESCE(SUM(pnl_usd), 0) FROM fav_pilot_orders "
-                "WHERE mode=? AND settled_at IS NOT NULL AND substr(settled_at,1,10)=?",
-                (mode, today_str),
-            ).fetchone()
-            today_pnl = today_pnl_row[0] if today_pnl_row else 0.0
+            today_pnl = db.fav_pilot_realized_pnl_on(mode, today_str)
             lines.append(
                 f"    Today's realized PnL ({mode}): {_fmt_usd(today_pnl)} / "
                 f"daily loss limit {_fmt_usd(-daily_loss_limit)}"
@@ -672,16 +652,9 @@ def section(db, today) -> "tuple[list[str], dict]":
 
         since_7d = (today - timedelta(days=7)).isoformat() if hasattr(today, "isoformat") else None
         if since_7d:
-            week_row = db._conn.execute(
-                "SELECT COUNT(*), "
-                "SUM(CASE WHEN status IN ('paper','filled','partial') THEN 1 ELSE 0 END), "
-                "COALESCE(SUM(pnl_usd), 0) "
-                "FROM fav_pilot_orders WHERE decision='entered' AND decided_at>=?",
-                (since_7d,),
-            ).fetchone()
-            week_entered, week_filled, week_pnl = week_row if week_row else (0, 0, 0.0)
+            week_entered, week_filled, week_pnl = db.fav_pilot_last_n_days_summary(since_7d)
             lines.append(
-                f"  Last 7 days: entered={week_entered} filled={week_filled or 0} "
+                f"  Last 7 days: entered={week_entered} filled={week_filled} "
                 f"PnL={_fmt_usd(week_pnl)}"
             )
     except Exception:
