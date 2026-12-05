@@ -41,6 +41,7 @@ from src.logging_config import setup_logging
 from src.monitoring.alerts import AlertManager
 from src.risk.manager import RiskManager
 from src.strategy.scanner import scan_markets, is_highest_temp_market, is_lowest_temp_market
+from src.strategy.favourite_pilot import run_favourite_pilot
 from src.weather.builder import (
     _build_weather, _station_in_active_window, build_weather_for_pricing,
     build_weather_low_for_scanning, persist_metar_for_climb_stations,
@@ -283,6 +284,13 @@ _SCAN_DECISION_ACCEPTED_FIELDS = frozenset(
 _SCAN_DECISION_KNOWN_DROPPED_FIELDS = frozenset({
     "yes_bid_levels", "yes_ask_levels", "no_bid_levels", "no_ask_levels",
     "yes_book_status", "no_book_status", "settlement_date",
+    # Issue #1553: token ids added to the scanner snapshot for
+    # src.strategy.favourite_pilot's own use (it reads them straight off
+    # the snapshot row passed into run_favourite_pilot). scan_decisions has
+    # no use for a CLOB token id in its per-poll decision history, so these
+    # are a deliberate drop here too, same as the order-book diagnostics
+    # above.
+    "yes_token_id", "no_token_id",
 })
 
 
@@ -688,6 +696,19 @@ def poll_once(
     # full-population store consumed by the Brier skill test (#822).  Additive
     # only -- scan_decisions and the Edge tab are untouched.
     _write_bracket_evaluations(snapshots, has_live_trader=live_trader is not None)
+
+    # H4 favourite-rule pilot engine (issue #1553, epic #1558) -- paper mode
+    # only until #1554 ships live execution. FAV_PILOT_MODE defaults to
+    # 'off', so this is a zero-behaviour-change no-op until an operator
+    # opts in from the dashboard Config tab. Isolated like the heartbeat
+    # above: a failure here must never block the rest of the poll, and
+    # run_favourite_pilot() already never raises on its own -- this is a
+    # second, belt-and-suspenders guard.
+    if db is not None:
+        try:
+            run_favourite_pilot(snapshots, db, poll_ts=ts)
+        except Exception:
+            log.warning("[run] favourite pilot failed", exc_info=True)
 
     # scan_decisions (issue #756): one entry per evaluated high-side bracket,
     # keyed by ticker, seeded from the scanner's per-bracket gate_verdict.

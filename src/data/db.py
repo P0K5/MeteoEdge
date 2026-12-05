@@ -454,6 +454,49 @@ CREATE TABLE IF NOT EXISTS scan_decisions (
 );
 CREATE INDEX IF NOT EXISTS idx_scan_decisions_station_date ON scan_decisions(station, date);
 
+-- H4 favourite-rule pilot (issue #1553, epic #1558): one row per ticker,
+-- recording the paper-mode pilot's decision (entered/skipped) the FIRST
+-- time that market's ask qualifies the model-free favourite-longshot rule
+-- (#1545), plus the paper fill and (once resolved) settlement PnL.
+-- UNIQUE(ticker) enforces "each market is decided exactly once" (a market
+-- skipped because of a cap is never re-evaluated on a later poll). Fully
+-- separate table -- src.strategy.favourite_pilot never writes to trades,
+-- open_positions, or scan_decisions. status is nullable: a 'skipped'
+-- decision never attempts an order, so it has no fill status at all;
+-- 'entered' rows get status='paper' in this issue (#1554 will write real
+-- order_id/fill status for live-mode entries without changing this schema).
+CREATE TABLE IF NOT EXISTS fav_pilot_orders (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    decided_at           TEXT NOT NULL,
+    station              TEXT NOT NULL,
+    ticker               TEXT NOT NULL,
+    token_id             TEXT,
+    market_date          TEXT NOT NULL,
+    bracket_low          REAL,
+    bracket_high         REAL,
+    side                 TEXT NOT NULL CHECK(side IN ('YES','NO')),
+    quoted_ask_cents     INTEGER NOT NULL,
+    mode                 TEXT NOT NULL CHECK(mode IN ('paper','live')),
+    decision             TEXT NOT NULL CHECK(decision IN ('entered','skipped')),
+    skip_reason          TEXT,
+    stake_usd            REAL NOT NULL,
+    requested_contracts  REAL,
+    order_id             TEXT,
+    status               TEXT CHECK(status IS NULL OR status IN ('paper','filled','partial','unfilled','rejected','error')),
+    filled_contracts     REAL,
+    avg_fill_price_cents REAL,
+    fee_usd              REAL,
+    resolved_yes         INTEGER CHECK(resolved_yes IS NULL OR resolved_yes IN (0,1)),
+    won                  INTEGER CHECK(won IS NULL OR won IN (0,1)),
+    pnl_usd              REAL,
+    settled_at           TEXT,
+    UNIQUE(ticker)
+);
+CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_open
+    ON fav_pilot_orders(decision, settled_at);
+CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_station_date
+    ON fav_pilot_orders(station, market_date);
+
 -- ---------------------------------------------------------------------------
 -- Copy-trading tables (issue #1502, 2026-11: program wound down, application
 -- code removed). These CREATE TABLE/INDEX declarations -- and the ALTER
@@ -2039,6 +2082,134 @@ class Database:
             )
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # fav_pilot_orders (issue #1553, epic #1558)
+    # ------------------------------------------------------------------
+
+    def fav_pilot_decided_tickers(self) -> set:
+        """Return every ticker already decided (entered OR skipped) by the
+        favourite-rule pilot -- the set a poll must never re-evaluate
+        (issue #1553: "each market decided exactly once, at its first
+        qualifying poll")."""
+        with self._lock:
+            cur = self._conn.execute("SELECT ticker FROM fav_pilot_orders")
+            return {row[0] for row in cur.fetchall()}
+
+    def insert_fav_pilot_order(
+        self,
+        *,
+        decided_at: str,
+        station: str,
+        ticker: str,
+        market_date: str,
+        side: str,
+        quoted_ask_cents: int,
+        mode: str,
+        decision: str,
+        stake_usd: float,
+        token_id: "str | None" = None,
+        bracket_low: "float | None" = None,
+        bracket_high: "float | None" = None,
+        skip_reason: "str | None" = None,
+        requested_contracts: "float | None" = None,
+        order_id: "str | None" = None,
+        status: "str | None" = None,
+        filled_contracts: "float | None" = None,
+        avg_fill_price_cents: "float | None" = None,
+        fee_usd: "float | None" = None,
+    ) -> "int | None":
+        """Insert one pilot decision row (entered or skipped).
+
+        Returns the new row's id, or ``None`` if *ticker* was already
+        decided -- ``INSERT OR IGNORE`` against ``UNIQUE(ticker)`` so a
+        race between two near-simultaneous polls deciding the same ticker
+        can never raise or duplicate a decision.
+        """
+        if side not in ("YES", "NO"):
+            raise ValueError(f"invalid side: {side!r}")
+        if mode not in ("paper", "live"):
+            raise ValueError(f"invalid mode: {mode!r}")
+        if decision not in ("entered", "skipped"):
+            raise ValueError(f"invalid decision: {decision!r}")
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO fav_pilot_orders("
+                "decided_at,station,ticker,token_id,market_date,bracket_low,bracket_high,"
+                "side,quoted_ask_cents,mode,decision,skip_reason,stake_usd,requested_contracts,"
+                "order_id,status,filled_contracts,avg_fill_price_cents,fee_usd) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    decided_at, station, ticker, token_id, market_date, bracket_low, bracket_high,
+                    side, quoted_ask_cents, mode, decision, skip_reason, stake_usd, requested_contracts,
+                    order_id, status, filled_contracts, avg_fill_price_cents, fee_usd,
+                ),
+            )
+            self._conn.commit()
+            return cur.lastrowid if cur.rowcount else None
+
+    def fav_pilot_entries_count_city_day(self, station: str, market_date: str) -> int:
+        """Count ``entered`` pilot decisions for ``(station, market_date)``
+        -- the ``cap_city_day`` gate, checked first."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COUNT(*) FROM fav_pilot_orders "
+                "WHERE decision='entered' AND station=? AND market_date=?",
+                (station, market_date),
+            )
+            return cur.fetchone()[0]
+
+    def fav_pilot_entries_count_day(self, decided_date: str) -> int:
+        """Count ``entered`` pilot decisions whose ``decided_at`` falls on
+        *decided_date* (``YYYY-MM-DD``, UTC) -- the ``cap_daily`` gate,
+        checked second."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COUNT(*) FROM fav_pilot_orders "
+                "WHERE decision='entered' AND substr(decided_at,1,10)=?",
+                (decided_date,),
+            )
+            return cur.fetchone()[0]
+
+    def fav_pilot_open_exposure_usd(self) -> float:
+        """Sum ``stake_usd`` of every ``entered`` pilot row not yet settled
+        -- the ``cap_exposure`` gate, checked third."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COALESCE(SUM(stake_usd), 0) FROM fav_pilot_orders "
+                "WHERE decision='entered' AND settled_at IS NULL"
+            )
+            return float(cur.fetchone()[0])
+
+    def fav_pilot_unsettled_entered(self) -> list[dict]:
+        """Return every ``entered`` pilot row not yet settled, for
+        ``src.strategy.favourite_pilot.settle_pilot_orders``."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL"
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def fav_pilot_settle_order(
+        self,
+        row_id: int,
+        *,
+        resolved_yes: bool,
+        won: bool,
+        pnl_usd: float,
+        settled_at: str,
+    ) -> None:
+        """Record the settlement outcome for one pilot row, keyed by its
+        own ``fav_pilot_orders.id`` primary key (NOT the exchange
+        ``order_id`` column)."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE fav_pilot_orders SET resolved_yes=?, won=?, pnl_usd=?, settled_at=? "
+                "WHERE id=?",
+                (int(resolved_yes), int(won), pnl_usd, settled_at, row_id),
+            )
+            self._conn.commit()
 
     # ------------------------------------------------------------------
     # get_copy_live_positions -- KEPT after the 2026-11 copy-trading

@@ -10,6 +10,12 @@ from src.config import STATIONS, LOG_DIR, CANDIDATES_CSV, STATION_TZ, LIVE_TRADE
 from src.http_client import fetch
 from src.data.polymarket import fetch_market_final_price, fetch_market_resolution
 from src.utils.log_rotation import iter_rotated_jsonl
+# NOT imported at module level (issue #1553): src.scripts.favourite_rule_eval
+# (which src.strategy.favourite_pilot depends on) imports
+# src.scripts.resolve_bracket_outcomes, which in turn imports
+# resolve_trade_date from THIS module -- a top-level import here would be a
+# circular import. Deferred to call time in _settle_pilot_orders() instead,
+# by which point this module has already finished initialising.
 
 # How many days back each settle run re-checks unsettled rows. Markets that
 # have not resolved on Polymarket by the 12:00 UTC run (the common case — UMA
@@ -232,8 +238,28 @@ def _log_csv_settlement_deprecated() -> None:
     )
 
 
+def _settle_pilot_orders(db) -> None:
+    """Isolated wrapper around favourite_pilot.settle_pilot_orders (issue
+    #1553) -- a failure here must never block the rest of the daily settle
+    job, same discipline as every other isolated hook in this codebase."""
+    if db is None:
+        return
+    try:
+        from src.strategy.favourite_pilot import settle_pilot_orders  # deferred -- see module-level comment
+        settle_pilot_orders(db)
+    except Exception:
+        log.warning("[settle] favourite pilot settlement failed", exc_info=True)
+
+
 def settle_yesterday():
     """For each candidate from yesterday, record whether it would have won."""
+    # H4 favourite-rule pilot settlement (issue #1553, epic #1558) runs
+    # unconditionally, ahead of the legacy CANDIDATES_CSV guard below --
+    # fav_pilot_orders is a wholly separate table with no dependency on the
+    # candidates.csv log, so it must not be skipped just because that log
+    # happens to be empty/missing.
+    _settle_pilot_orders(_open_db())
+
     if not CANDIDATES_CSV.exists():
         log.info("[settle] No candidates to settle.")
         return
@@ -547,6 +573,7 @@ if __name__ == "__main__":
                 log.info("  [%s] daily high = %.1f°F", station, h)
         _log_csv_settlement_deprecated()
         _db = _open_db()
+        _settle_pilot_orders(_db)
         settle_live_trades(target, truth, db=_db)
         settle_shadow_trades(target, truth, db=_db)
     else:
