@@ -495,3 +495,300 @@ class TestNoOtherTableTouched:
         assert db._conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
         assert db._conn.execute("SELECT COUNT(*) FROM open_positions").fetchone()[0] == 0
         assert db._conn.execute("SELECT COUNT(*) FROM scan_decisions").fetchone()[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# Health report (issue #1555, epic #1558)
+# ---------------------------------------------------------------------------
+
+def _snap(ticker, station="KORD", market_date="2026-12-01", ts="2026-12-01T01:00:00+00:00",
+          yes_ask=90, no_ask=10):
+    return {
+        "ticker": ticker, "station": station, "date": market_date,
+        "yes_ask": yes_ask, "no_ask": no_ask, "ts": ts, "direction": "high",
+        "bracket_low": 80.0, "bracket_high": 82.0, "is_next_day": 0,
+    }
+
+
+class TestReplayH4WithCaps:
+    def test_cap_city_day_skips_second_entry_same_station_date(self):
+        from src.strategy.favourite_pilot import _replay_h4_with_caps
+        snaps = [
+            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
+            _snap("B", station="KORD", ts="2026-12-01T02:00:00+00:00"),
+        ]
+        entered = _replay_h4_with_caps(
+            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
+            max_per_city_day=1, max_per_day=1000, max_open_exposure=1_000_000,
+        )
+        assert [e["ticker"] for e in entered] == ["A"]
+
+    def test_cap_daily_skips_third_entry_same_day_different_station(self):
+        from src.strategy.favourite_pilot import _replay_h4_with_caps
+        snaps = [
+            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
+            _snap("B", station="KMIA", ts="2026-12-01T02:00:00+00:00"),
+            _snap("C", station="KHOU", ts="2026-12-01T03:00:00+00:00"),
+        ]
+        entered = _replay_h4_with_caps(
+            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
+            max_per_city_day=1000, max_per_day=2, max_open_exposure=1_000_000,
+        )
+        assert [e["ticker"] for e in entered] == ["A", "B"]
+
+    def test_cap_exposure_skips_over_cap_entry(self):
+        from src.strategy.favourite_pilot import _replay_h4_with_caps
+        snaps = [
+            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
+            _snap("B", station="KMIA", ts="2026-12-01T02:00:00+00:00"),
+        ]
+        entered = _replay_h4_with_caps(
+            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
+            max_per_city_day=1000, max_per_day=1000, max_open_exposure=8.0,
+        )
+        assert [e["ticker"] for e in entered] == ["A"]  # 0+5<=8, then 5+5>8
+
+    def test_exposure_clears_the_day_after_market_date(self):
+        """A position settling on market_date clears the day after -- a
+        later entry on a subsequent day must see it as closed, not open."""
+        from src.strategy.favourite_pilot import _replay_h4_with_caps
+        snaps = [
+            _snap("A", station="KORD", market_date="2026-12-01", ts="2026-12-01T01:00:00+00:00"),
+            _snap("B", station="KMIA", market_date="2026-12-02", ts="2026-12-02T01:00:00+00:00"),
+        ]
+        entered = _replay_h4_with_caps(
+            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
+            max_per_city_day=1000, max_per_day=1000, max_open_exposure=8.0,
+        )
+        # A's exposure cleared before B's decision date (2026-12-02 > clears_on
+        # 2026-12-02) -- so B is NOT blocked, unlike the same-day case above.
+        assert [e["ticker"] for e in entered] == ["A", "B"]
+
+    def test_chronological_order_not_input_order_decides_caps(self):
+        from src.strategy.favourite_pilot import _replay_h4_with_caps
+        # B's snapshot row comes first in the list but has a LATER ts --
+        # the earlier-ts entry (A) must be the one that claims the
+        # city-day slot, regardless of list order.
+        snaps = [
+            _snap("B", station="KORD", ts="2026-12-01T05:00:00+00:00"),
+            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
+        ]
+        entered = _replay_h4_with_caps(
+            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
+            max_per_city_day=1, max_per_day=1000, max_open_exposure=1_000_000,
+        )
+        assert [e["ticker"] for e in entered] == ["A"]
+
+    def test_non_qualifying_row_is_never_entered(self):
+        from src.strategy.favourite_pilot import _replay_h4_with_caps
+        snaps = [_snap("A", yes_ask=50, no_ask=50)]
+        entered = _replay_h4_with_caps(
+            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
+            max_per_city_day=1000, max_per_day=1000, max_open_exposure=1_000_000,
+        )
+        assert entered == []
+
+
+class TestComputeH4Benchmark:
+    def test_benchmark_scores_capped_entries_against_known_outcomes(self, tmp_path):
+        from src.strategy.favourite_pilot import compute_h4_benchmark
+
+        base = tmp_path / "snapshots.jsonl"
+        with open(base, "w") as f:
+            for row in [
+                _snap("A", station="KORD", market_date="2026-12-01", ts="2026-12-01T01:00:00+00:00"),
+                _snap("B", station="KORD", market_date="2026-12-01", ts="2026-12-01T02:00:00+00:00"),  # capped
+                _snap("C", station="KMIA", market_date="2026-12-01", ts="2026-12-01T03:00:00+00:00"),
+            ]:
+                f.write(f"{__import__('json').dumps(row)}\n")
+
+        db = _db()
+        _set(
+            db, FAV_PILOT_MODE="paper", FAV_PILOT_STAKE_USD=5.0,
+            FAV_PILOT_MAX_PER_CITY_DAY=1, FAV_PILOT_MAX_TRADES_PER_DAY=1000,
+            FAV_PILOT_MAX_OPEN_EXPOSURE_USD=1_000_000,
+        )
+
+        with patch(
+            "src.strategy.favourite_pilot.load_outcomes",
+            return_value={"A": True, "C": False},
+        ):
+            result = compute_h4_benchmark(
+                db, window_start="2026-12-01T00:00:00+00:00", snapshot_base=base,
+            )
+
+        # B was capped out (same city-day as A) and never reaches outcome
+        # resolution at all -- only A and C are scored.
+        assert result["n_entered"] == 2
+        assert result["n"] == 2
+        assert result["mean_roi"] is not None
+        assert result["cum_pnl_per_stake"] is not None
+
+    def test_benchmark_with_no_qualifying_entries_is_graceful(self, tmp_path):
+        from src.strategy.favourite_pilot import compute_h4_benchmark
+        base = tmp_path / "snapshots.jsonl"
+        base.write_text("")
+        db = _db()
+        _set(db, FAV_PILOT_MODE="paper")
+        result = compute_h4_benchmark(db, window_start="2026-12-01T00:00:00+00:00", snapshot_base=base)
+        assert result == {
+            "n_entered": 0, "n": 0, "mean_roi": None,
+            "ci_lo": None, "ci_hi": None, "p5": None, "cum_pnl_per_stake": 0,
+        }
+
+
+class TestFavPilotBenchmarkTable:
+    def test_upsert_is_idempotent_per_date_mode(self):
+        db = _db()
+        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="paper", n=5, mean_roi=0.01, cum_pnl_per_stake=0.25)
+        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="paper", n=9, mean_roi=0.02, cum_pnl_per_stake=0.9)
+        rows = db.fav_pilot_benchmark_rows(mode="paper")
+        assert len(rows) == 1
+        assert rows[0]["n"] == 9
+        assert rows[0]["mean_roi"] == pytest.approx(0.02)
+
+    def test_paper_and_live_rows_for_same_date_coexist(self):
+        db = _db()
+        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="paper", n=1, mean_roi=0.0, cum_pnl_per_stake=0.0)
+        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="live", n=2, mean_roi=0.1, cum_pnl_per_stake=1.0)
+        assert len(db.fav_pilot_benchmark_rows()) == 2
+
+    def test_invalid_mode_rejected(self):
+        db = _db()
+        with pytest.raises(ValueError):
+            db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="bogus", n=1, mean_roi=None, cum_pnl_per_stake=None)
+
+
+class TestConfigUpdatedAt:
+    def test_returns_updated_at_for_existing_key(self):
+        db = _db()
+        db.set_config("FAV_PILOT_MODE", "paper")
+        assert db.get_config_updated_at("FAV_PILOT_MODE") is not None
+
+    def test_returns_none_for_missing_key(self):
+        db = Database(":memory:")  # no seed_config -- bot_config is empty
+        assert db.get_config_updated_at("NOPE") is None
+
+
+# ---------------------------------------------------------------------------
+# section() -- daily_health_report.py adapter
+# ---------------------------------------------------------------------------
+
+class TestSectionAdapter:
+    def test_empty_table_renders_without_error(self):
+        from src.strategy.favourite_pilot import section
+        db = _db()
+        lines, flags = section(db, datetime.now(timezone.utc))
+        assert flags == {}
+        text = "\n".join(lines)
+        assert "Favourite pilot (H4)" in text
+        assert "decided=0 entered=0 skipped=0" in text
+        assert "n/a -- pilot is off" in text
+
+    def test_paper_only_data_renders_money_and_benchmark(self, monkeypatch):
+        from src.strategy.favourite_pilot import section
+        db = _db()
+        _set(db, FAV_PILOT_MODE="paper", FAV_PILOT_STAKE_USD=5.0)
+        run_favourite_pilot(
+            [_row("TICK-A", station="KORD", market_date="2026-12-05", yes_ask=85, no_ask=15)],
+            db, poll_ts="2026-12-05T12:00:00+00:00",
+        )
+        row = db.fav_pilot_unsettled_entered()[0]
+        db.fav_pilot_settle_order(
+            row["id"], resolved_yes=True, won=True, pnl_usd=0.5,
+            settled_at=datetime.now(timezone.utc).isoformat(),
+        )
+        monkeypatch.setattr(
+            "src.strategy.favourite_pilot.compute_h4_benchmark",
+            lambda *a, **kw: {
+                "n_entered": 1, "n": 1, "mean_roi": 0.01,
+                "ci_lo": None, "ci_hi": None, "p5": None, "cum_pnl_per_stake": 0.05,
+            },
+        )
+        lines, flags = section(db, datetime.now(timezone.utc))
+        text = "\n".join(lines)
+        assert "paper: realized +$0.50" in text
+        assert "live: no settled entries yet" in text
+        assert "n/a -- live execution ships in #1554" in text
+        assert "Benchmark (paper window" in text
+        # The mocked benchmark must have been persisted.
+        rows = db.fav_pilot_benchmark_rows(mode="paper")
+        assert len(rows) == 1
+        assert rows[0]["n"] == 1
+
+    def test_mixed_paper_and_live_data_renders_both(self):
+        from src.strategy.favourite_pilot import section
+        db = _db()
+        _set(db, FAV_PILOT_MODE="paper")
+        # paper, settled
+        db.insert_fav_pilot_order(
+            decided_at="2026-12-04T12:00:00+00:00", station="KORD", ticker="P1",
+            market_date="2026-12-04", side="YES", quoted_ask_cents=85, mode="paper",
+            decision="entered", stake_usd=5.0, requested_contracts=5.88,
+            status="paper", filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05,
+        )
+        p1 = db.fav_pilot_unsettled_entered()[0]
+        db.fav_pilot_settle_order(
+            p1["id"], resolved_yes=True, won=True, pnl_usd=0.8,
+            settled_at=datetime.now(timezone.utc).isoformat(),
+        )
+        # live, filled -- written directly (the engine itself never writes
+        # mode='live' rows yet -- #1554), to exercise the live fill-quality
+        # rendering path ahead of that issue landing.
+        db.insert_fav_pilot_order(
+            decided_at="2026-12-04T13:00:00+00:00", station="KMIA", ticker="L1",
+            market_date="2026-12-04", side="YES", quoted_ask_cents=90, mode="live",
+            decision="entered", stake_usd=5.0, requested_contracts=5.55,
+            status="filled", filled_contracts=5.55, avg_fill_price_cents=91, fee_usd=0.05,
+        )
+        l1 = db.fav_pilot_unsettled_entered()
+        l1_row = [r for r in l1 if r["ticker"] == "L1"][0]
+        db.fav_pilot_settle_order(
+            l1_row["id"], resolved_yes=False, won=False, pnl_usd=-0.5,
+            settled_at=datetime.now(timezone.utc).isoformat(),
+        )
+
+        lines, flags = section(db, datetime.now(timezone.utc))
+        text = "\n".join(lines)
+        assert "paper: realized +$0.80" in text
+        assert "live: realized -$0.50" in text
+        assert "Fill rate: +100.00% (1 live entries)" in text
+        assert "Slippage: mean +1.00c" in text
+
+    def test_section_degrades_gracefully_on_error(self, monkeypatch):
+        from src.strategy.favourite_pilot import section
+        db = _db()
+
+        def _boom(*a, **kw):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr("src.strategy.favourite_pilot.get_live_config", _boom)
+        lines, flags = section(db, datetime.now(timezone.utc))
+        assert flags == {}
+        assert any("unavailable" in line for line in lines)
+
+    def test_section_never_raises_with_none_db(self):
+        from src.strategy.favourite_pilot import section
+        # Not a supported call pattern (db=None breaks almost every query),
+        # but the outer try/except must still degrade gracefully rather
+        # than propagate.
+        lines, flags = section(None, datetime.now(timezone.utc))
+        assert flags == {}
+        assert any("unavailable" in line for line in lines)
+
+
+class TestDailyHealthReportWiring:
+    def test_adapter_is_imported_and_callable(self, monkeypatch):
+        from src.scripts import daily_health_report
+
+        called = {}
+
+        def _fake_section(db, today):
+            called["ok"] = True
+            return (["Favourite pilot (H4)", "-" * 50, ""], {})
+
+        monkeypatch.setattr(daily_health_report, "_build_favourite_pilot_status", _fake_section)
+        db = _db()
+        body = daily_health_report.build_report(db)
+        assert called.get("ok") is True
+        assert "Favourite pilot (H4)" in body

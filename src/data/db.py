@@ -497,6 +497,33 @@ CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_open
 CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_station_date
     ON fav_pilot_orders(station, market_date);
 
+-- Favourite-rule-pilot benchmark series (issue #1555, epic #1558, amended
+-- 2026-12-05 per design spec #1559): one row per (date, mode), persisted by
+-- the daily health report so the dashboard's /api/pilot/equity (#1557)
+-- never has to re-scan logs/snapshots itself. Each row is the SAME-WINDOW
+-- H4 Rule A result, with the pilot's own caps (FAV_PILOT_MAX_PER_CITY_DAY/
+-- _MAX_TRADES_PER_DAY/_MAX_OPEN_EXPOSURE_USD) replayed against the snapshot
+-- archive -- see src.strategy.favourite_pilot's benchmark functions. date
+-- is a UTC calendar date (the as-of date for the row's cumulative figures,
+-- not an entry date) -- mode is whichever FAV_PILOT_MODE was active when the
+-- row was computed -- the window restarts (and a new mode's rows begin)
+-- at every mode change, so 'paper' and 'live' rows are never from
+-- overlapping windows. PRIMARY KEY(date, mode) makes the daily upsert
+-- idempotent -- re-running the health report for the same day never
+-- duplicates or drifts the series. Point estimates only (n, mean_roi,
+-- cum_pnl_per_stake) -- no CI band is stored (the health report's own text
+-- still computes and shows one via clustered_bootstrap -- only the point
+-- series needed by the equity chart is persisted here).
+CREATE TABLE IF NOT EXISTS fav_pilot_benchmark (
+    date               TEXT NOT NULL,
+    mode               TEXT NOT NULL CHECK(mode IN ('paper','live')),
+    n                  INTEGER NOT NULL,
+    mean_roi           REAL,
+    cum_pnl_per_stake  REAL,
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (date, mode)
+);
+
 -- ---------------------------------------------------------------------------
 -- Copy-trading tables (issue #1502, 2026-11: program wound down, application
 -- code removed). These CREATE TABLE/INDEX declarations -- and the ALTER
@@ -2212,6 +2239,49 @@ class Database:
             self._conn.commit()
 
     # ------------------------------------------------------------------
+    # fav_pilot_benchmark (issue #1555, epic #1558)
+    # ------------------------------------------------------------------
+
+    def upsert_fav_pilot_benchmark(
+        self,
+        *,
+        date: str,
+        mode: str,
+        n: int,
+        mean_roi: "float | None",
+        cum_pnl_per_stake: "float | None",
+    ) -> None:
+        """Idempotent per ``(date, mode)`` -- re-running the health report
+        for the same day overwrites that day's row rather than duplicating
+        it (issue #1555's own acceptance criterion)."""
+        if mode not in ("paper", "live"):
+            raise ValueError(f"invalid mode: {mode!r}")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO fav_pilot_benchmark(date, mode, n, mean_roi, cum_pnl_per_stake, updated_at) "
+                "VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(date, mode) DO UPDATE SET "
+                "n=excluded.n, mean_roi=excluded.mean_roi, "
+                "cum_pnl_per_stake=excluded.cum_pnl_per_stake, updated_at=excluded.updated_at",
+                (date, mode, n, mean_roi, cum_pnl_per_stake, self._now()),
+            )
+            self._conn.commit()
+
+    def fav_pilot_benchmark_rows(self, mode: "str | None" = None) -> "list[dict]":
+        """Return every ``fav_pilot_benchmark`` row, oldest first -- the
+        series ``/api/pilot/equity`` (#1557) will read. Optionally filtered
+        to one *mode*."""
+        with self._lock:
+            if mode is not None:
+                cur = self._conn.execute(
+                    "SELECT * FROM fav_pilot_benchmark WHERE mode=? ORDER BY date ASC", (mode,)
+                )
+            else:
+                cur = self._conn.execute("SELECT * FROM fav_pilot_benchmark ORDER BY date ASC")
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    # ------------------------------------------------------------------
     # get_copy_live_positions -- KEPT after the 2026-11 copy-trading
     # removal (issue #1502). This is NOT leftover copy-trading code: the
     # weather bot's own real-money /api/portfolio endpoint
@@ -3918,6 +3988,18 @@ class Database:
         with self._lock:
             cur = self._conn.execute(
                 "SELECT value FROM bot_config WHERE key=?", (key,)
+            )
+            row = cur.fetchone()
+            return row[0] if row else None
+
+    def get_config_updated_at(self, key: str) -> "str | None":
+        """Return when *key* was last written (``bot_config.updated_at``),
+        or ``None`` if no row exists. Issue #1555: this is how the health
+        report answers "Mode: ... plus the time it last changed" for
+        ``FAV_PILOT_MODE`` without a dedicated change-history table."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT updated_at FROM bot_config WHERE key=?", (key,)
             )
             row = cur.fetchone()
             return row[0] if row else None
