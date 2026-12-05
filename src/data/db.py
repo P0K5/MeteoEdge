@@ -497,6 +497,33 @@ CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_open
 CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_station_date
     ON fav_pilot_orders(station, market_date);
 
+-- Favourite-rule-pilot benchmark series (issue #1555, epic #1558, amended
+-- 2026-12-05 per design spec #1559): one row per (date, mode), persisted by
+-- the daily health report so the dashboard's /api/pilot/equity (#1557)
+-- never has to re-scan logs/snapshots itself. Each row is the SAME-WINDOW
+-- H4 Rule A result, with the pilot's own caps (FAV_PILOT_MAX_PER_CITY_DAY/
+-- _MAX_TRADES_PER_DAY/_MAX_OPEN_EXPOSURE_USD) replayed against the snapshot
+-- archive -- see src.strategy.favourite_pilot's benchmark functions. date
+-- is a UTC calendar date (the as-of date for the row's cumulative figures,
+-- not an entry date) -- mode is whichever FAV_PILOT_MODE was active when the
+-- row was computed -- the window restarts (and a new mode's rows begin)
+-- at every mode change, so 'paper' and 'live' rows are never from
+-- overlapping windows. PRIMARY KEY(date, mode) makes the daily upsert
+-- idempotent -- re-running the health report for the same day never
+-- duplicates or drifts the series. Point estimates only (n, mean_roi,
+-- cum_pnl_per_stake) -- no CI band is stored (the health report's own text
+-- still computes and shows one via clustered_bootstrap -- only the point
+-- series needed by the equity chart is persisted here).
+CREATE TABLE IF NOT EXISTS fav_pilot_benchmark (
+    date               TEXT NOT NULL,
+    mode               TEXT NOT NULL CHECK(mode IN ('paper','live')),
+    n                  INTEGER NOT NULL,
+    mean_roi           REAL,
+    cum_pnl_per_stake  REAL,
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (date, mode)
+);
+
 -- ---------------------------------------------------------------------------
 -- Copy-trading tables (issue #1502, 2026-11: program wound down, application
 -- code removed). These CREATE TABLE/INDEX declarations -- and the ALTER
@@ -2191,6 +2218,98 @@ class Database:
             cols = [d[0] for d in cur.description]
             return [dict(zip(cols, row)) for row in cur.fetchall()]
 
+    def fav_pilot_decision_counts(self, decided_date: "str | None" = None) -> "dict[str, int]":
+        """``{"entered": n, "skipped": n}`` -- issue #1555's health-report
+        section. *decided_date* (``YYYY-MM-DD``) restricts to that UTC day
+        (exact match, same convention as ``fav_pilot_entries_count_day``);
+        ``None`` means all-time."""
+        with self._lock:
+            if decided_date is not None:
+                cur = self._conn.execute(
+                    "SELECT decision, COUNT(*) FROM fav_pilot_orders "
+                    "WHERE substr(decided_at,1,10)=? GROUP BY decision",
+                    (decided_date,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT decision, COUNT(*) FROM fav_pilot_orders GROUP BY decision"
+                )
+            return dict(cur.fetchall())
+
+    def fav_pilot_skip_reason_counts(self, decided_date: "str | None" = None) -> "dict[str, int]":
+        """``{skip_reason: n, ...}`` over ``decision='skipped'`` rows --
+        issue #1555's health-report section. Same *decided_date* convention
+        as ``fav_pilot_decision_counts``."""
+        with self._lock:
+            if decided_date is not None:
+                cur = self._conn.execute(
+                    "SELECT skip_reason, COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='skipped' AND substr(decided_at,1,10)=? GROUP BY skip_reason",
+                    (decided_date,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT skip_reason, COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='skipped' GROUP BY skip_reason"
+                )
+            return dict(cur.fetchall())
+
+    def fav_pilot_live_entered_rows(self) -> "list[dict]":
+        """``status``/``quoted_ask_cents``/``avg_fill_price_cents`` for
+        every ``mode='live'`` entered row -- issue #1555's "Fill quality
+        (live)" bullet. Empty until #1554 starts writing live rows."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT status, quoted_ask_cents, avg_fill_price_cents FROM fav_pilot_orders "
+                "WHERE mode='live' AND decision='entered'"
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def fav_pilot_settled_rows(self, mode: str) -> "list[dict]":
+        """``pnl_usd``/``stake_usd``/``station``/``market_date`` for every
+        settled ``entered`` row in *mode* -- issue #1555's "Money" bullet
+        (realized PnL, mean ROI/entry, clustered CI, computed per mode)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT pnl_usd, stake_usd, station, market_date FROM fav_pilot_orders "
+                "WHERE decision='entered' AND mode=? AND settled_at IS NOT NULL",
+                (mode,),
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def fav_pilot_realized_pnl_on(self, mode: str, settled_date: str) -> float:
+        """Sum of ``pnl_usd`` for *mode* rows settled on *settled_date*
+        (``YYYY-MM-DD``, UTC) -- issue #1555's "today's realized PnL vs
+        FAV_PILOT_DAILY_LOSS_LIMIT_USD" bullet."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COALESCE(SUM(pnl_usd), 0) FROM fav_pilot_orders "
+                "WHERE mode=? AND settled_at IS NOT NULL AND substr(settled_at,1,10)=?",
+                (mode, settled_date),
+            )
+            return float(cur.fetchone()[0])
+
+    def fav_pilot_last_n_days_summary(self, since_iso: str) -> "tuple[int, int, float]":
+        """``(entered, filled, pnl_usd)`` for ``decided_at >= since_iso`` --
+        issue #1555's "Last 7 days" bullet. ``filled`` counts rows whose
+        ``status`` reflects an actual (paper or live) position, as opposed
+        to a skip."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COUNT(*), "
+                "SUM(CASE WHEN status IN ('paper','filled','partial') THEN 1 ELSE 0 END), "
+                "COALESCE(SUM(pnl_usd), 0) "
+                "FROM fav_pilot_orders WHERE decision='entered' AND decided_at>=?",
+                (since_iso,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return (0, 0, 0.0)
+            entered, filled, pnl = row
+            return (entered, filled or 0, pnl)
+
     def fav_pilot_settle_order(
         self,
         row_id: int,
@@ -2210,6 +2329,49 @@ class Database:
                 (int(resolved_yes), int(won), pnl_usd, settled_at, row_id),
             )
             self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # fav_pilot_benchmark (issue #1555, epic #1558)
+    # ------------------------------------------------------------------
+
+    def upsert_fav_pilot_benchmark(
+        self,
+        *,
+        date: str,
+        mode: str,
+        n: int,
+        mean_roi: "float | None",
+        cum_pnl_per_stake: "float | None",
+    ) -> None:
+        """Idempotent per ``(date, mode)`` -- re-running the health report
+        for the same day overwrites that day's row rather than duplicating
+        it (issue #1555's own acceptance criterion)."""
+        if mode not in ("paper", "live"):
+            raise ValueError(f"invalid mode: {mode!r}")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO fav_pilot_benchmark(date, mode, n, mean_roi, cum_pnl_per_stake, updated_at) "
+                "VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(date, mode) DO UPDATE SET "
+                "n=excluded.n, mean_roi=excluded.mean_roi, "
+                "cum_pnl_per_stake=excluded.cum_pnl_per_stake, updated_at=excluded.updated_at",
+                (date, mode, n, mean_roi, cum_pnl_per_stake, self._now()),
+            )
+            self._conn.commit()
+
+    def fav_pilot_benchmark_rows(self, mode: "str | None" = None) -> "list[dict]":
+        """Return every ``fav_pilot_benchmark`` row, oldest first -- the
+        series ``/api/pilot/equity`` (#1557) will read. Optionally filtered
+        to one *mode*."""
+        with self._lock:
+            if mode is not None:
+                cur = self._conn.execute(
+                    "SELECT * FROM fav_pilot_benchmark WHERE mode=? ORDER BY date ASC", (mode,)
+                )
+            else:
+                cur = self._conn.execute("SELECT * FROM fav_pilot_benchmark ORDER BY date ASC")
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
 
     # ------------------------------------------------------------------
     # get_copy_live_positions -- KEPT after the 2026-11 copy-trading
@@ -3918,6 +4080,18 @@ class Database:
         with self._lock:
             cur = self._conn.execute(
                 "SELECT value FROM bot_config WHERE key=?", (key,)
+            )
+            row = cur.fetchone()
+            return row[0] if row else None
+
+    def get_config_updated_at(self, key: str) -> "str | None":
+        """Return when *key* was last written (``bot_config.updated_at``),
+        or ``None`` if no row exists. Issue #1555: this is how the health
+        report answers "Mode: ... plus the time it last changed" for
+        ``FAV_PILOT_MODE`` without a dedicated change-history table."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT updated_at FROM bot_config WHERE key=?", (key,)
             )
             row = cur.fetchone()
             return row[0] if row else None

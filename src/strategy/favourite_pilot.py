@@ -64,15 +64,24 @@ NULL`` are ever touched.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+import statistics
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
 
-from src.config import CONFIG_DEFAULTS, get_live_config
+from pathlib import Path
+
+from src.config import CONFIG_DEFAULTS, SNAPSHOTS_JSONL, get_live_config
 from src.scripts.favourite_rule_eval import (
     DEFAULT_DB_PATH,
     DEFAULT_FEE_RATE,
     DEFAULT_GAMMA_CACHE_PATH,
+    ISSUE_1545_T0,
+    build_trade_rows,
+    clustered_bootstrap,
     fee_fraction,
     load_outcomes,
+    load_snapshots,
+    select_first_qualifying_entries,
 )
 
 log = logging.getLogger(__name__)
@@ -294,3 +303,362 @@ def settle_pilot_orders(
         settled_now, pending,
     )
     return {"settled": settled_now, "pending": pending}
+
+
+# ---------------------------------------------------------------------------
+# Health report (issue #1555, epic #1558)
+# ---------------------------------------------------------------------------
+#
+# Amended 2026-12-05 (PM): per design spec #1559, the benchmark series is
+# now PERSISTED (fav_pilot_benchmark table, idempotent per (date, mode)) so
+# the dashboard (#1557) never re-scans logs/snapshots itself. Everything
+# below is descriptive, never part of any verdict (build_report() wraps
+# every section in its own try/except already; section() below adds a
+# second, inner one, matching favourite_rule_eval.section()'s own belt-
+# and-suspenders pattern).
+
+#: A position entered against a market settling on day D is approximated as
+#: still "open" (counted toward FAV_PILOT_MAX_OPEN_EXPOSURE_USD) through the
+#: end of day D, clearing this many days later -- see
+#: _replay_h4_with_caps' docstring for why this approximation exists.
+EXPOSURE_CLEAR_DAYS = 1
+
+#: bot_config keys proposed (not yet implemented -- #1554) for the
+#: kill-switch banner/status, per design spec #1559's own "Open questions"
+#: #1 ("a FAV_PILOT_KILL_SWITCH_TRIPPED_AT / _REASON pair of live-read
+#: bot_config keys, mirroring the existing FAV_PILOT_MODE pattern"). Reading
+#: them now (via plain get_config, never raising if absent) means this
+#: section picks up real kill-switch data automatically the day #1554 starts
+#: writing these keys, with no further changes needed here -- until then
+#: get_config() returns None for both and the section renders "n/a".
+KILL_SWITCH_TRIPPED_AT_KEY = "FAV_PILOT_KILL_SWITCH_TRIPPED_AT"
+KILL_SWITCH_REASON_KEY = "FAV_PILOT_KILL_SWITCH_REASON"
+
+
+def _fmt_usd(value: "float | None") -> str:
+    if value is None:
+        return "n/a"
+    sign = "+" if value >= 0 else "-"
+    return f"{sign}${abs(value):,.2f}"
+
+
+def _fmt_pct(value: "float | None", digits: int = 2) -> str:
+    if value is None:
+        return "n/a"
+    return f"{value * 100:+.{digits}f}%"
+
+
+def _mode_window_start(db) -> str:
+    """ISO8601 timestamp the current ``FAV_PILOT_MODE`` value was last
+    written -- the start of its active window (issue #1555: "window =
+    current mode's active period, restarts at each mode change").
+
+    Falls back to #1545's own T0 if ``bot_config`` has no row yet (should
+    not happen after ``seed_config()`` runs, but this function must never
+    raise out of the health report)."""
+    return db.get_config_updated_at("FAV_PILOT_MODE") or ISSUE_1545_T0
+
+
+def _replay_h4_with_caps(
+    snapshots: "list[dict]",
+    *,
+    lo_cents: int,
+    hi_cents: int,
+    stake_usd: float,
+    max_per_city_day: int,
+    max_per_day: int,
+    max_open_exposure: float,
+) -> "list[dict]":
+    """Replay H4 Rule A's own entry selection against *snapshots*, applying
+    the SAME three caps ``run_favourite_pilot`` enforces live, in the same
+    order (``cap_city_day`` -> ``cap_daily`` -> ``cap_exposure``), against
+    fresh in-memory counters -- NOT a read of ``fav_pilot_orders``. This is
+    "what would H4 Rule A have entered, under today's caps, over this
+    window" -- issue #1555's Benchmark section.
+
+    **Exposure-clearing approximation.** The live engine's ``cap_exposure``
+    gate checks real settlement state (``fav_pilot_orders.settled_at``) --
+    this historical replay has no such clock, only each entry's own
+    ``market_date``. Every market here settles same-day or next-day (see
+    this module's docstring), so a position is approximated as open through
+    the end of its ``market_date`` and cleared ``EXPOSURE_CLEAR_DAYS`` later
+    -- a documented stand-in for data this replay doesn't have, deliberately
+    on the side of over-counting (never under-counting) open exposure.
+
+    Returns one dict per entered ticker, same shape as
+    ``select_first_qualifying_entries`` plus ``stake_usd``.
+    """
+    entries = select_first_qualifying_entries(snapshots, lo_cents, hi_cents, hourly=False)
+    # Chronological replay -- caps depend on decision order, same as a live
+    # poll loop sees them. A missing ts can't be ordered; drop it (mirrors
+    # select_first_qualifying_entries's own "can't be keyed" drops).
+    entries = [e for e in entries if e.get("ts")]
+    entries.sort(key=lambda e: e["ts"])
+
+    city_day_counts: "dict[tuple, int]" = defaultdict(int)
+    day_counts: "dict[str, int]" = defaultdict(int)
+    open_positions: "list[tuple[str, float]]" = []  # (clears_on date str, stake_usd)
+    entered: "list[dict]" = []
+
+    for e in entries:
+        decided_date = str(e["ts"])[:10]
+        station, market_date = e["station"], e["date"]
+
+        open_positions = [
+            (clears_on, s) for clears_on, s in open_positions if clears_on > decided_date
+        ]
+        open_exposure = sum(s for _clears_on, s in open_positions)
+
+        if city_day_counts[(station, market_date)] >= max_per_city_day:
+            continue
+        if day_counts[decided_date] >= max_per_day:
+            continue
+        if open_exposure + stake_usd > max_open_exposure:
+            continue
+
+        try:
+            clears_on = (
+                date.fromisoformat(str(market_date)) + timedelta(days=EXPOSURE_CLEAR_DAYS)
+            ).isoformat()
+        except (TypeError, ValueError):
+            clears_on = decided_date  # unparseable -- never blocks a later entry
+
+        city_day_counts[(station, market_date)] += 1
+        day_counts[decided_date] += 1
+        open_positions.append((clears_on, stake_usd))
+        entered.append({**e, "stake_usd": stake_usd})
+
+    return entered
+
+
+def compute_h4_benchmark(
+    db,
+    *,
+    window_start: str,
+    window_end: "str | None" = None,
+    n_resamples: int = 2000,
+    snapshot_base: Path = SNAPSHOTS_JSONL,
+    db_path: "Path | None" = DEFAULT_DB_PATH,
+    gamma_cache_path: "Path | None" = DEFAULT_GAMMA_CACHE_PATH,
+) -> dict:
+    """Same-window H4 Rule A, same pilot caps, replayed against the
+    snapshot archive -- issue #1555's "Benchmark" section / the persisted
+    ``fav_pilot_benchmark`` table.
+
+    Uses ``favourite_rule_eval.load_snapshots`` -- the same date-pruned,
+    field-projected streaming loader the #1545 forward test itself uses --
+    so a growing snapshot archive never makes this slow (issue #1555's own
+    memory/runtime constraint). *snapshot_base*/*db_path*/*gamma_cache_path*
+    mirror ``favourite_rule_eval.evaluate``'s own override parameters, so
+    tests never need to monkeypatch module globals.
+
+    Returns ``{"n_entered", "n", "mean_roi", "ci_lo", "ci_hi", "p5",
+    "cum_pnl_per_stake"}``, all ``None``/0 when nothing qualifies. *n* is the
+    number of RESOLVED (settled) entries the bootstrap actually scored --
+    the figure that should be compared with the pilot's own n side by side.
+    """
+    live = get_live_config(db)
+    lo_cents = int(live.get("FAV_PILOT_ASK_MIN_CENTS", CONFIG_DEFAULTS["FAV_PILOT_ASK_MIN_CENTS"]))
+    hi_cents = int(live.get("FAV_PILOT_ASK_MAX_CENTS", CONFIG_DEFAULTS["FAV_PILOT_ASK_MAX_CENTS"]))
+    stake_usd = float(live.get("FAV_PILOT_STAKE_USD", CONFIG_DEFAULTS["FAV_PILOT_STAKE_USD"]))
+    max_per_city_day = int(
+        live.get("FAV_PILOT_MAX_PER_CITY_DAY", CONFIG_DEFAULTS["FAV_PILOT_MAX_PER_CITY_DAY"])
+    )
+    max_per_day = int(
+        live.get("FAV_PILOT_MAX_TRADES_PER_DAY", CONFIG_DEFAULTS["FAV_PILOT_MAX_TRADES_PER_DAY"])
+    )
+    max_open_exposure = float(
+        live.get("FAV_PILOT_MAX_OPEN_EXPOSURE_USD", CONFIG_DEFAULTS["FAV_PILOT_MAX_OPEN_EXPOSURE_USD"])
+    )
+
+    snapshots = load_snapshots(since=window_start, until=window_end, base=snapshot_base)
+    entered = _replay_h4_with_caps(
+        snapshots,
+        lo_cents=lo_cents, hi_cents=hi_cents, stake_usd=stake_usd,
+        max_per_city_day=max_per_city_day, max_per_day=max_per_day,
+        max_open_exposure=max_open_exposure,
+    )
+    outcomes = load_outcomes(
+        {e["ticker"] for e in entered}, db_path=db_path, gamma_cache_path=gamma_cache_path
+    )
+    rows = build_trade_rows(entered, outcomes, fee_rate=DEFAULT_FEE_RATE)
+    boot = clustered_bootstrap(rows, n_resamples=n_resamples)
+
+    cum_pnl_per_stake = sum(
+        r["roi"] * r["stake_usd"] for r in rows if r["roi"] is not None
+    )
+    return {
+        "n_entered": len(entered),
+        "n": boot["n"],
+        "mean_roi": boot["mean_roi"],
+        "ci_lo": boot["ci_lo"],
+        "ci_hi": boot["ci_hi"],
+        "p5": boot["p5"],
+        "cum_pnl_per_stake": cum_pnl_per_stake,
+    }
+
+
+def _clustered_roi_summary(rows: "list[dict]", n_resamples: int = 2000) -> dict:
+    """*rows* is ``db.fav_pilot_settled_rows()``'s own shape -- one dict per
+    settled pilot entry, keys ``pnl_usd``/``stake_usd``/``station``/
+    ``market_date``. Builds the ``{"roi", "cluster_key"}`` shape
+    ``clustered_bootstrap`` expects (key ``(station, market_date)``, per
+    issue #1555's own "Money" bullet) and returns its result plus
+    ``realized_pnl_usd``."""
+    realized_pnl_usd = sum(r["pnl_usd"] for r in rows if r["pnl_usd"] is not None)
+    boot_rows = [
+        {"roi": r["pnl_usd"] / r["stake_usd"], "cluster_key": (r["station"], r["market_date"])}
+        for r in rows
+        if r["pnl_usd"] is not None and r["stake_usd"]
+    ]
+    boot = clustered_bootstrap(boot_rows, n_resamples=n_resamples)
+    boot["realized_pnl_usd"] = realized_pnl_usd
+    return boot
+
+
+def _build_money_lines(db, mode: str) -> "list[str]":
+    rows = db.fav_pilot_settled_rows(mode)
+    if not rows:
+        return [f"    {mode}: no settled entries yet"]
+
+    summary = _clustered_roi_summary(rows)
+    line = (
+        f"    {mode}: realized {_fmt_usd(summary['realized_pnl_usd'])}, "
+        f"n={summary['n']}, mean ROI/entry {_fmt_pct(summary['mean_roi'])}"
+    )
+    if summary["n"] >= 30:
+        line += f", 95% CI [{_fmt_pct(summary['ci_lo'])}, {_fmt_pct(summary['ci_hi'])}]"
+    else:
+        line += f" (CI needs n>=30, have {summary['n']})"
+    return [line]
+
+
+def _build_live_fill_quality_lines(db) -> "list[str]":
+    rows = db.fav_pilot_live_entered_rows()
+    if not rows:
+        # #1554 (live execution) hasn't shipped -- FAV_PILOT_MODE=live
+        # writes zero rows today (this module's own docstring), so there is
+        # nothing to score yet. Dependency note on issue #1555 itself.
+        return ["    (n/a -- live execution ships in #1554, no live fills yet)"]
+
+    n_live = len(rows)
+    status_counts = Counter(r["status"] for r in rows)
+    fill_rate = (status_counts.get("filled", 0) + status_counts.get("partial", 0)) / n_live
+
+    slippages = [
+        r["avg_fill_price_cents"] - r["quoted_ask_cents"]
+        for r in rows
+        if r["status"] in ("filled", "partial")
+        and r["avg_fill_price_cents"] is not None and r["quoted_ask_cents"] is not None
+    ]
+    lines = [f"    Fill rate: {_fmt_pct(fill_rate)} ({n_live} live entries)"]
+    if slippages:
+        sorted_slip = sorted(slippages)
+        p90_idx = min(int(0.9 * len(sorted_slip)), len(sorted_slip) - 1)
+        mean_slip = statistics.mean(slippages)
+        at_ask = sum(1 for s in slippages if s == 0)
+        lines.append(
+            f"    Slippage: mean {mean_slip:+.2f}c, p90 {sorted_slip[p90_idx]:+.2f}c, "
+            f"{at_ask / len(slippages) * 100:.1f}% filled at quoted ask"
+        )
+    else:
+        lines.append("    Slippage: n/a (no filled/partial live fills yet)")
+    return lines
+
+
+def section(db, today) -> "tuple[list[str], dict]":
+    """Health-report adapter (``(db, today)`` builder signature, mirrors
+    ``favourite_rule_eval.section``) -- ``daily_health_report.py`` imports
+    and calls this directly.
+
+    Purely descriptive -- never feeds ``_build_verdict`` -- and wrapped in
+    its own try/except (``build_report`` also wraps every section, but this
+    mirrors ``favourite_rule_eval.section``'s own belt-and-suspenders
+    pattern) so a bug here can never break the rest of the report.
+    """
+    lines = ["Favourite pilot (H4)", "-" * 50]
+    try:
+        today_str = today.strftime("%Y-%m-%d") if hasattr(today, "strftime") else str(today)[:10]
+        live = get_live_config(db)
+        mode = live.get("FAV_PILOT_MODE", CONFIG_DEFAULTS["FAV_PILOT_MODE"])
+        mode_changed_at = db.get_config_updated_at("FAV_PILOT_MODE") or "n/a"
+        kill_switch_tripped_at = db.get_config("FAV_PILOT_KILL_SWITCH_TRIPPED_AT")
+
+        if kill_switch_tripped_at:
+            reason = db.get_config("FAV_PILOT_KILL_SWITCH_REASON") or "unknown reason"
+            kill_switch_line = f"tripped at {kill_switch_tripped_at} ({reason})"
+        else:
+            kill_switch_line = "n/a -- pending #1554 (kill switch not implemented yet)"
+        lines.append(f"  Mode: {mode} (since {mode_changed_at}); kill switch: {kill_switch_line}")
+
+        # Decided / entered / skipped -- today and all-time, skip_reason breakdown.
+        for label, decided_date in (("Today", today_str), ("All-time", None)):
+            decision_counts = db.fav_pilot_decision_counts(decided_date)
+            decided = sum(decision_counts.values())
+            entered = decision_counts.get("entered", 0)
+            skipped = decision_counts.get("skipped", 0)
+            skip_breakdown = db.fav_pilot_skip_reason_counts(decided_date)
+            breakdown_str = ", ".join(f"{reason}={cnt}" for reason, cnt in skip_breakdown.items()) or "none"
+            lines.append(
+                f"  {label}: decided={decided} entered={entered} skipped={skipped} "
+                f"(skip reasons: {breakdown_str})"
+            )
+
+        lines.append("  Fill quality (live):")
+        lines.extend(_build_live_fill_quality_lines(db))
+
+        lines.append("  Money:")
+        open_exposure = db.fav_pilot_open_exposure_usd()
+        max_open_exposure = float(
+            live.get("FAV_PILOT_MAX_OPEN_EXPOSURE_USD", CONFIG_DEFAULTS["FAV_PILOT_MAX_OPEN_EXPOSURE_USD"])
+        )
+        lines.append(f"    Open exposure: {_fmt_usd(open_exposure)} / cap {_fmt_usd(max_open_exposure)}")
+        for m in ("paper", "live"):
+            lines.extend(_build_money_lines(db, m))
+        if mode in ("paper", "live"):
+            daily_loss_limit = float(
+                live.get("FAV_PILOT_DAILY_LOSS_LIMIT_USD", CONFIG_DEFAULTS["FAV_PILOT_DAILY_LOSS_LIMIT_USD"])
+            )
+            today_pnl = db.fav_pilot_realized_pnl_on(mode, today_str)
+            lines.append(
+                f"    Today's realized PnL ({mode}): {_fmt_usd(today_pnl)} / "
+                f"daily loss limit {_fmt_usd(-daily_loss_limit)}"
+            )
+
+        lines.append("  Benchmark (same window, H4 Rule A, same caps applied to the snapshot logs):")
+        if mode in ("paper", "live"):
+            window_start = _mode_window_start(db)
+            benchmark = compute_h4_benchmark(db, window_start=window_start)
+            try:
+                db.upsert_fav_pilot_benchmark(
+                    date=today_str, mode=mode, n=benchmark["n"],
+                    mean_roi=benchmark["mean_roi"], cum_pnl_per_stake=benchmark["cum_pnl_per_stake"],
+                )
+            except Exception:
+                log.exception("[favourite_pilot] fav_pilot_benchmark upsert failed")
+            lines.append(
+                f"    Benchmark ({mode} window since {window_start}): "
+                f"n={benchmark['n']} mean ROI/entry {_fmt_pct(benchmark['mean_roi'])}"
+                + (
+                    f", 95% CI [{_fmt_pct(benchmark['ci_lo'])}, {_fmt_pct(benchmark['ci_hi'])}]"
+                    if benchmark["n"] >= 30 else f" (CI needs n>=30, have {benchmark['n']})"
+                )
+            )
+            lines.append(
+                f"    This gap (pilot realized vs benchmark) is the cost of real execution."
+            )
+        else:
+            lines.append("    n/a -- pilot is off, no active window")
+
+        since_7d = (today - timedelta(days=7)).isoformat() if hasattr(today, "isoformat") else None
+        if since_7d:
+            week_entered, week_filled, week_pnl = db.fav_pilot_last_n_days_summary(since_7d)
+            lines.append(
+                f"  Last 7 days: entered={week_entered} filled={week_filled} "
+                f"PnL={_fmt_usd(week_pnl)}"
+            )
+    except Exception:
+        log.exception("[favourite_pilot] health report section failed")
+        lines.append("  (unavailable -- query error)")
+    lines.append("")
+    return lines, {}
