@@ -240,10 +240,11 @@ OUTCOME_SOURCES = (OUTCOME_SOURCE_RESOLVER, OUTCOME_SOURCE_SETTLEMENTS)
 def _iter_csv_rows(base: Path) -> Iterator[dict]:
     """Yield dict rows across every rotated (and possibly gzipped) source for *base*.
 
-    Mirrors ``scripts/prob_cap_shadow_report.py``'s ``_iter_csv_rows`` -- no
-    shared CSV-rotation helper exists yet (only the JSONL side,
-    ``iter_rotated_jsonl``), so this is intentionally duplicated rather than
-    introducing a new cross-script dependency for one loop.
+    No shared CSV-rotation helper exists yet (only the JSONL side,
+    ``iter_rotated_jsonl``), so this small reader is implemented locally
+    rather than introducing a new cross-script dependency for one loop.
+    (It used to mirror an identical helper in ``scripts/prob_cap_shadow_report.py``;
+    that script was retired in issue #1550, but the pattern here is unchanged.)
     """
     for path in rotated_sources(base):
         is_gz = path.suffix == ".gz"

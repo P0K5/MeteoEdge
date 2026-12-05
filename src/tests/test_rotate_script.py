@@ -61,7 +61,6 @@ def test_rotate_all_required_logs(fake_repo_root):
         "archive.log",
         "capture_forecasts.log",
         "health_report.log",
-        "prob_cap_report.log",
         "purge.log",
         "resolve_outcomes.log",
         "settle.log",

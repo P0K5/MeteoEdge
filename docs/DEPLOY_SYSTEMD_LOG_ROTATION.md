@@ -2,7 +2,7 @@
 
 ## Overview
 
-This document describes how to deploy the systemd log rotation mechanism on the live production host. The rotation uses **copytruncate** (safe for systemd's `StandardOutput=append:` targets) and applies to all eight MeteoEdge service logs.
+This document describes how to deploy the systemd log rotation mechanism on the live production host. The rotation uses **copytruncate** (safe for systemd's `StandardOutput=append:` targets) and applies to all seven MeteoEdge service logs.
 
 ## Logs Rotated
 
@@ -12,7 +12,6 @@ This document describes how to deploy the systemd log rotation mechanism on the 
 | `meteoedge-archive.service` | `logs/archive.log` |
 | `meteoedge-capture-forecasts.service` | `logs/capture_forecasts.log` |
 | `meteoedge-health-report.service` | `logs/health_report.log` |
-| `meteoedge-prob-cap-report.service` | `logs/prob_cap_report.log` |
 | `meteoedge-purge-retention.service` | `logs/purge.log` |
 | `meteoedge-resolve-outcomes.service` | `logs/resolve_outcomes.log` |
 | `meteoedge-settle.service` | `logs/settle.log` |
@@ -93,7 +92,6 @@ sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/bot.log
 sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/archive.log
 sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/capture_forecasts.log
 sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/health_report.log
-sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/prob_cap_report.log
 sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/purge.log
 sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/resolve_outcomes.log
 sudo chown p0k5:p0k5 /home/p0k5/MeteoEdge/logs/settle.log

@@ -10,5 +10,10 @@ WorkingDirectory=/home/p0k5/MeteoEdge
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/home/p0k5/MeteoEdge/.env
 ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u -m src.scripts.resolve_bracket_outcomes --out logs/reports
+# Issue #1550 host-safety net: a runaway batch job gets OOM-killed on its
+# own instead of freezing the whole host (see docs/OPERATIONS.md's
+# "Host safety net" note for how these caps were set).
+MemoryMax=4G
+Nice=10
 StandardOutput=append:/home/p0k5/MeteoEdge/logs/resolve_outcomes.log
 StandardError=append:/home/p0k5/MeteoEdge/logs/resolve_outcomes.log

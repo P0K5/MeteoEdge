@@ -35,6 +35,53 @@ This script:
 3. Reloads systemd, removes retired units, and enables the bot and timers
 4. Displays current status
 
+Re-running `sudo deploy/systemd/install.sh` after pulling a change to any
+unit file in `deploy/systemd/` re-installs the updated copy to
+`/etc/systemd/system/` and reloads systemd — this is also how the
+`MemoryMax`/`Nice` caps below reach a host that already has the units
+installed from before issue #1550.
+
+### Host safety net: `MemoryMax`/`Nice` caps (issue #1550)
+
+Five heavy, timer-driven batch units — `meteoedge-archive.service`,
+`meteoedge-capture-forecasts.service`, `meteoedge-resolve-outcomes.service`,
+`meteoedge-health-report.service`, and `meteoedge-settle.service` — now set
+`MemoryMax` and `Nice=10`:
+
+| Unit | `MemoryMax` |
+|---|---|
+| `meteoedge-archive.service` | `4G` |
+| `meteoedge-capture-forecasts.service` | `4G` |
+| `meteoedge-resolve-outcomes.service` | `4G` |
+| `meteoedge-health-report.service` | `3G` |
+| `meteoedge-settle.service` | `3G` |
+
+**Why:** a buggy or data-growth-driven runaway in any one of these batch
+jobs now gets OOM-killed by the cgroup on its own (that job fails, visible in
+`systemctl status`/the health report's restart count) instead of exhausting
+all 15 GB of host RAM and freezing everything, including the live trading
+bot — the exact failure mode issue #1550 was filed for (originally observed
+on `meteoedge-prob-cap-report.service`, since retired; see the row above).
+
+**`meteoedge.service` (the live trading bot) is deliberately never capped**
+— it is the one process that must not be killed under memory pressure.
+
+**Measurement caveat.** The archive/capture-forecasts/resolve-outcomes
+figures (4G) and health-report figure (3G) reuse the PM's own
+originally-specified values from issue #1550 (roughly 2x the ~10 min/~7.5 min
+CPU "normal day" runs the issue's own evidence table describes for the
+batch-job class in general); `meteoedge-settle.service`'s 3G is a reasoned
+estimate (settle.py's per-run data window is bounded by
+`SETTLE_LOOKBACK_DAYS=14`, lighter than the full-archive jobs) rather than an
+independently measured number. None of these were confirmed against a real
+run's `systemctl show <unit> -p MemoryPeak` or journald "memory peak" line —
+this development environment has no access to the production host or to
+systemd at all (Windows, no WSL distro with systemd). **Operator action
+item:** after deploying, check `systemctl show <unit> -p MemoryPeak` (or the
+journald "Consumed … memory peak" line) for each of the five units after
+their first real run under the new caps, and tighten/loosen the cap if the
+measured peak isn't comfortably (~2x) below it.
+
 ### Systemd Units
 
 #### meteoedge.service
@@ -121,7 +168,7 @@ Audited every unit in `deploy/systemd/`:
 |---|---|---|---|
 | `meteoedge`, `meteoedge-copy-signals` | simple (persistent) | `always`, `RestartSec=10s` | Intentional. `StartLimitIntervalSec=0` declared explicitly (never give up) |
 | `cryptoedge` | simple (persistent) | `always`, `RestartSec=15s` | Intentional. `StartLimitIntervalSec=0` declared explicitly (never give up) |
-| every other `.service` (archive, capture-forecasts, copy-health, copy-live-settle, copy-screening, copy-settle, cryptoedge-resolve, health-report, prob-cap-report, purge-retention, resolve-outcomes, rotate-logs, settle) | oneshot, timer-driven | none (default `no`) | Correct. Must stay without `Restart=` |
+| every other `.service` (archive, capture-forecasts, copy-health, copy-live-settle, copy-screening, copy-settle, cryptoedge-resolve, health-report, purge-retention, resolve-outcomes, rotate-logs, settle) | oneshot, timer-driven | none (default `no`) | Correct. Must stay without `Restart=` |
 
 Persistent units deliberately never enter `failed` from restart rate: they declare
 `StartLimitIntervalSec=0` so a transient outage (network/API/DNS) cannot leave the live
@@ -233,6 +280,8 @@ WorkingDirectory=/home/p0k5/MeteoEdge
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/home/p0k5/MeteoEdge/.env
 ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u -m src.scripts.settle
+MemoryMax=3G
+Nice=10
 StandardOutput=append:/home/p0k5/MeteoEdge/logs/settle.log
 StandardError=append:/home/p0k5/MeteoEdge/logs/settle.log
 ```
@@ -265,87 +314,31 @@ sudo systemctl start meteoedge-settle.service
 sudo journalctl -u meteoedge-settle.service -f
 ```
 
-#### meteoedge-prob-cap-report.service / meteoedge-prob-cap-report.timer
+#### meteoedge-prob-cap-report.service / meteoedge-prob-cap-report.timer — RETIRED (issue #1550)
 
-One-shot service, run daily at **12:30 UTC** (after `meteoedge-settle.timer` at
-12:00 UTC) by `meteoedge-prob-cap-report.timer`. Runs
-`scripts/prob_cap_shadow_report.py`, the self-gating shadow report for the
-`MODEL_PROB_CAP` decision tracked by issues #551/#570.
+This unit ran `scripts/prob_cap_shadow_report.py` daily at 12:30 UTC, the
+self-gating shadow report for the `MODEL_PROB_CAP` decision tracked by issues
+#551/#570. That decision was closed on 2026-11-10 (cap=0.97, adopted via
+#1490), nothing downstream ever consumed the report's output, and the user
+disabled the timer on the host on 2026-12-05. Issue #1550 deleted the script,
+its tests, and the `meteoedge-prob-cap-report.{service,timer}` unit files,
+and removed them from `deploy/systemd/install.sh`.
 
-```ini
-[Unit]
-Description=MeteoEdge prob-cap shadow report (issue #570 / #551)
-After=network-online.target meteoedge-settle.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-User=p0k5
-WorkingDirectory=/home/p0k5/MeteoEdge
-Environment=PYTHONUNBUFFERED=1
-EnvironmentFile=/home/p0k5/MeteoEdge/.env
-ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u scripts/prob_cap_shadow_report.py
-StandardOutput=append:/home/p0k5/MeteoEdge/logs/prob_cap_report.log
-StandardError=append:/home/p0k5/MeteoEdge/logs/prob_cap_report.log
-```
-
-```ini
-[Unit]
-Description=Run MeteoEdge prob-cap shadow report daily at 12:30 UTC (after settlement)
-
-[Timer]
-OnCalendar=*-*-* 12:30:00 UTC
-AccuracySec=1m
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-**What it does:**
-- Self-gating: counts distinct dates with non-NULL `p_yes_raw` candidate data
-  (from `logs/candidates.csv`) since PR #564 deployed. Below `--min-days`
-  (default 7) it logs one line and exits 0 — safe to run every day from the
-  moment the timer is installed, well before there is 7 days of data.
-- At/above the threshold, writes `backtest_results/prob_cap_shadow_<date>.md`:
-  clamp saturation rate, distribution of `p_yes_raw` among clamped candidates,
-  a simulated `MODEL_PROB_CAP` comparison across 0.95/0.97/0.98 (NO side only
-  — the protected side), a two-channel breakout (edge-driven vs
-  gate-headroom-driven, see the script's module docstring) with
-  `MAX_CONFIDENCE_YES_FOR_NO` held fixed per the binding PM spec on issue
-  #570, a `RANK_ON_RAW_PROB` ordering simulation, and an explicit
-  change/hold/extend-window recommendation.
-- **No live gate changes**: this script only reads `logs/candidates.csv`,
-  `logs/settlements.csv`, and `logs/snapshots.jsonl` and writes a markdown
-  report. It never touches `MODEL_PROB_CAP`, `MAX_CONFIDENCE_YES_FOR_NO`, or
-  any other live config.
-- **`logs/settlements.csv` is frozen and deprecated** (see
-  [The settlements.csv leg is deprecated](#the-settlementscsv-leg-is-deprecated-issue-683)
-  under Settlement, below) — `settle.py` stopped writing it on 2026-06-18 and
-  now never will again. This script still reads it defensively (a missing or
-  stale file is tolerated), but its settlements-fed sections report 0/0 until
-  #682 re-points them at the DB `trades` table.
-
-**Operational commands:**
+If the unit is still installed on a host from before this change, clean it up:
 ```bash
-# Check next scheduled run
-sudo systemctl list-timers meteoedge-prob-cap-report.timer
-
-# Manually trigger a run (e.g. to check gating status early)
-sudo systemctl start meteoedge-prob-cap-report.service
-
-# Or run directly without systemd (prints instead of writing a file)
-python scripts/prob_cap_shadow_report.py --dry-run
-
-# View logs
-sudo journalctl -u meteoedge-prob-cap-report.service -f
-tail -f logs/prob_cap_report.log
+sudo systemctl disable --now meteoedge-prob-cap-report.timer
+sudo rm -f /etc/systemd/system/meteoedge-prob-cap-report.{service,timer}
+sudo systemctl daemon-reload
 ```
+
+Historical `logs/reports/prob_cap_shadow_*.md` files on the host, and the
+committed `backtest_results/prob_cap_shadow_*.md` decision-evidence report,
+are unaffected and kept as a historical record.
 
 #### meteoedge-resolve-outcomes.service / meteoedge-resolve-outcomes.timer
 
 One-shot service, run daily at **13:00 UTC** (after `meteoedge-settle.timer` at
-12:00 and the 12:30 report jobs) by `meteoedge-resolve-outcomes.timer`. Runs
+12:00 UTC) by `meteoedge-resolve-outcomes.timer`. Runs
 `src/scripts/resolve_bracket_outcomes.py` — the outcome-resolution dry run
 (issue #850) with the ground-truth quality checks (issue #870).
 
@@ -362,6 +355,8 @@ WorkingDirectory=/home/p0k5/MeteoEdge
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/home/p0k5/MeteoEdge/.env
 ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u -m src.scripts.resolve_bracket_outcomes --out logs/reports
+MemoryMax=4G
+Nice=10
 StandardOutput=append:/home/p0k5/MeteoEdge/logs/resolve_outcomes.log
 StandardError=append:/home/p0k5/MeteoEdge/logs/resolve_outcomes.log
 ```
@@ -442,8 +437,8 @@ python -c "import json; print(len(json.load(open('logs/gamma_resolution_cache.js
 
 #### meteoedge-health-report.service / meteoedge-health-report.timer
 
-One-shot service, run daily at **14:00 UTC** (after settlement at 12:00,
-resolve-outcomes at 13:00, and prob-cap-report at 12:30) by
+One-shot service, run daily at **14:00 UTC** (after settlement at 12:00 and
+resolve-outcomes at 13:00) by
 `meteoedge-health-report.timer`. Runs `src/scripts/daily_health_report.py`,
 which queries the database for bot health, per-table write liveness, trading
 activity, data pipeline status, guardrail events, M3 station-day accrual,
@@ -463,6 +458,8 @@ WorkingDirectory=/home/p0k5/MeteoEdge
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/home/p0k5/MeteoEdge/.env
 ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u -m src.scripts.daily_health_report
+MemoryMax=3G
+Nice=10
 StandardOutput=append:/home/p0k5/MeteoEdge/logs/health_report.log
 StandardError=append:/home/p0k5/MeteoEdge/logs/health_report.log
 ```
@@ -662,8 +659,8 @@ WantedBy=timers.target
 ```
 
 **Why 03:00 UTC:** Isolated from the 12:00–14:00 UTC settlement/report cluster
-(settle at 12:00, prob-cap-report at 12:30, resolve-outcomes at 13:00, health-report
-at 14:00) and the 00:05 purge-retention run at 01:00 UTC. No other timer occupies the
+(settle at 12:00, resolve-outcomes at 13:00, health-report at 14:00) and the
+00:05 purge-retention run at 01:00 UTC. No other timer occupies the
 03:00 slot.
 
 **Rate-limit decision — shared host isolation:** The copy-screening job calls both
@@ -1611,13 +1608,12 @@ src.scripts.settle <date>` manual path no longer read `candidates.csv` or
 write `settlements.csv`; they log a single `"CSV settlement leg is
 deprecated (#683)"` info line and proceed straight to DB settlement.
 
-Remaining consumer: `scripts/prob_cap_shadow_report.py` still reads
+Former remaining consumer: `scripts/prob_cap_shadow_report.py` used to read
 `logs/settlements.csv` (via `SETTLEMENTS_CSV` in `src/config.py`) as one of
-its data sources for the #682 report. That script tolerates a missing or
-stale file (`rotated_sources()` skips nonexistent paths), and issue #682's
-own diagnosis (`backtest_results/prob_cap_data_diagnosis_2026-07-10.md`)
-recommends re-pointing `load_settled_candidates()` at the DB `trades` table
-instead — tracked separately under #682, not part of this deprecation.
+its data sources for the #682 report, tolerating a missing or stale file
+(`rotated_sources()` skips nonexistent paths). That script was retired in
+issue #1550 (the `MODEL_PROB_CAP` decision it tracked closed on 2026-11-10),
+so `settlements.csv` now has no remaining readers anywhere in the codebase.
 
 ### Live-trade settlement is DB-driven (issue #609)
 
