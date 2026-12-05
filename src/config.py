@@ -765,6 +765,33 @@ CONFIG_DEFAULTS: "dict[str, str | int | float | bool]" = {
     # which is shadow-only research on tomorrow's market and stays excluded
     # from every decision.
     "EARLIEST_ENTRY_LOCAL_HOUR": 6,
+    # H4 favourite-rule pilot engine (issue #1553, epic #1558): paper-mode
+    # validation of the pre-registered model-free favourite-longshot rule
+    # (#1545) before any real money moves (#1554's live execution). 'off'
+    # (default) means run_favourite_pilot() writes zero rows and changes no
+    # behaviour at all -- an operator must explicitly set this to 'paper' in
+    # the dashboard Config tab to start the pilot. 'live' is not implemented
+    # by this issue: src.strategy.favourite_pilot treats it identically to
+    # 'off' (logging one WARNING) until #1554 ships.
+    "FAV_PILOT_MODE": "off",
+    # Stake per paper/live entry, in USD (epic #1558's pilot default).
+    "FAV_PILOT_STAKE_USD": 5.0,
+    # Qualifying ask band, in integer cents, inclusive both ends -- matches
+    # favourite_rule_eval.ENTRY_LO_CENTS/ENTRY_HI_CENTS (#1545 Rule A), kept
+    # as independent live-config keys (not imported) so an operator can tune
+    # the pilot's band without touching the pre-registered analysis module.
+    "FAV_PILOT_ASK_MIN_CENTS": 80,
+    "FAV_PILOT_ASK_MAX_CENTS": 97,
+    # Caps, checked in this order by src.strategy.favourite_pilot:
+    # cap_city_day -> cap_daily -> cap_exposure.
+    "FAV_PILOT_MAX_PER_CITY_DAY": 1,
+    "FAV_PILOT_MAX_TRADES_PER_DAY": 20,
+    "FAV_PILOT_MAX_OPEN_EXPOSURE_USD": 100.0,
+    # Reserved for #1554 (live execution/safety) -- not read by this issue's
+    # paper-mode engine, but seeded now so the dashboard Config tab exposes
+    # the full pilot parameter set from day one.
+    "FAV_PILOT_DAILY_LOSS_LIMIT_USD": 25.0,
+    "FAV_PILOT_MAX_SLIPPAGE_CENTS": 0,
 }
 
 

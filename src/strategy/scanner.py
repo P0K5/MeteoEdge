@@ -1033,6 +1033,14 @@ def scan_markets(
                 "ts": ts, "station": station, "ticker": bracket.ticker,
                 "bracket_low": bracket.low_f, "bracket_high": bracket.high_f,
                 "yes_ask": bracket.yes_ask_cents, "no_ask": bracket.no_ask_cents,
+                # Token ids for each side, always populated by
+                # parse_bracket_from_market() regardless of
+                # ENABLE_CLOB_ENRICHMENT -- additive, issue #1553. The only
+                # consumer is src.strategy.favourite_pilot (needs the
+                # qualifying side's token id for the eventual #1554 order);
+                # scan_decisions deliberately does NOT persist these (see
+                # _SCAN_DECISION_KNOWN_DROPPED_FIELDS in src/scripts/run.py).
+                "yes_token_id": bracket.yes_token_id, "no_token_id": bracket.no_token_id,
                 # Unclamped float prices alongside the clamped cents fields
                 # above -- issue #1076. Additive only; no consumer of
                 # yes_ask/no_ask changes behaviour.

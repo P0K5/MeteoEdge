@@ -419,3 +419,64 @@ class TestUseEnsembleSigmaConfig:
         assert "description" in param
         assert len(param["description"]) > 0
         assert "ensemble" in param["description"].lower()
+
+
+# ---------------------------------------------------------------------------
+# Issue #1553 -- FAV_PILOT_* keys in the 'pilot' _CONFIG_META group
+# ---------------------------------------------------------------------------
+
+class TestFavPilotConfigKeys:
+    def test_fav_pilot_keys_in_config_defaults(self):
+        for key in (
+            "FAV_PILOT_MODE", "FAV_PILOT_STAKE_USD", "FAV_PILOT_ASK_MIN_CENTS",
+            "FAV_PILOT_ASK_MAX_CENTS", "FAV_PILOT_MAX_PER_CITY_DAY",
+            "FAV_PILOT_MAX_TRADES_PER_DAY", "FAV_PILOT_MAX_OPEN_EXPOSURE_USD",
+            "FAV_PILOT_DAILY_LOSS_LIMIT_USD", "FAV_PILOT_MAX_SLIPPAGE_CENTS",
+        ):
+            assert key in CONFIG_DEFAULTS, f"{key} missing from CONFIG_DEFAULTS"
+
+    def test_fav_pilot_mode_defaults_to_off(self):
+        assert CONFIG_DEFAULTS["FAV_PILOT_MODE"] == "off"
+
+    def test_fav_pilot_keys_in_pilot_group(self, api_client):
+        client, _ = api_client
+        data = client.get("/api/config").json()
+        assert "pilot" in data
+        for key in (
+            "FAV_PILOT_MODE", "FAV_PILOT_STAKE_USD", "FAV_PILOT_ASK_MIN_CENTS",
+            "FAV_PILOT_ASK_MAX_CENTS", "FAV_PILOT_MAX_PER_CITY_DAY",
+            "FAV_PILOT_MAX_TRADES_PER_DAY", "FAV_PILOT_MAX_OPEN_EXPOSURE_USD",
+            "FAV_PILOT_DAILY_LOSS_LIMIT_USD", "FAV_PILOT_MAX_SLIPPAGE_CENTS",
+        ):
+            assert key in data["pilot"], f"{key} missing from the 'pilot' group"
+
+    def test_fav_pilot_mode_default_value_is_off_via_api(self, api_client):
+        client, _ = api_client
+        data = client.get("/api/config").json()
+        assert data["pilot"]["FAV_PILOT_MODE"]["value"] == "off"
+
+    def test_patch_fav_pilot_mode_paper_happy_path(self, api_client):
+        client, db = api_client
+        resp = client.patch("/api/config", json={"key": "FAV_PILOT_MODE", "value": "paper"})
+        assert resp.status_code == 200
+        assert resp.json()["value"] == "paper"
+        assert db.get_config("FAV_PILOT_MODE") == "paper"
+
+    def test_patch_fav_pilot_mode_invalid_enum_returns_400(self, api_client):
+        client, _ = api_client
+        resp = client.patch("/api/config", json={"key": "FAV_PILOT_MODE", "value": "bogus"})
+        assert resp.status_code == 400
+
+    def test_patch_fav_pilot_stake_out_of_bounds_returns_400(self, api_client):
+        client, _ = api_client
+        resp = client.patch("/api/config", json={"key": "FAV_PILOT_STAKE_USD", "value": 9999.0})
+        assert resp.status_code == 400
+
+    def test_fav_pilot_live_read_each_poll(self):
+        """get_live_config must reflect a DB override without re-seeding --
+        the "no restart needed" requirement (issue #1553)."""
+        db = _db()
+        seed_config(db)
+        assert get_live_config(db)["FAV_PILOT_MODE"] == "off"
+        db.set_config("FAV_PILOT_MODE", "paper")
+        assert get_live_config(db)["FAV_PILOT_MODE"] == "paper"
