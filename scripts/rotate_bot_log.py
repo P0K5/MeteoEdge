@@ -10,7 +10,6 @@ Rotates:
   - logs/archive.log (from meteoedge-archive.service)
   - logs/capture_forecasts.log (from meteoedge-capture-forecasts.service)
   - logs/health_report.log (from meteoedge-health-report.service)
-  - logs/prob_cap_report.log (from meteoedge-prob-cap-report.service)
   - logs/purge.log (from meteoedge-purge-retention.service)
   - logs/resolve_outcomes.log (from meteoedge-resolve-outcomes.service)
   - logs/settle.log (from meteoedge-settle.service)
@@ -40,7 +39,6 @@ LOGS_TO_ROTATE = [
     "logs/archive.log",
     "logs/capture_forecasts.log",
     "logs/health_report.log",
-    "logs/prob_cap_report.log",
     "logs/purge.log",
     "logs/resolve_outcomes.log",
     "logs/settle.log",
