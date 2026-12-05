@@ -2199,12 +2199,60 @@ class Database:
             return cur.fetchone()[0]
 
     def fav_pilot_open_exposure_usd(self) -> float:
-        """Sum ``stake_usd`` of every ``entered`` pilot row not yet settled
-        -- the ``cap_exposure`` gate, checked third."""
+        """Sum the ACTUAL filled stake of every ``entered`` pilot row not
+        yet settled -- the ``cap_exposure`` gate, checked third.
+
+        Issue #1554: uses ``filled_contracts * avg_fill_price_cents / 100``
+        rather than the nominal ``stake_usd`` so a live partial/unfilled
+        fill only contributes its real dollar exposure (an unfilled or
+        rejected live row contributes 0). For a paper row these are always
+        numerically identical (paper always "fills" in full at the quoted
+        ask), so this is a no-behaviour-change refinement for #1553's
+        paper-mode rows -- it only changes anything once a live row with a
+        partial/zero fill exists.
+        """
         with self._lock:
             cur = self._conn.execute(
-                "SELECT COALESCE(SUM(stake_usd), 0) FROM fav_pilot_orders "
-                "WHERE decision='entered' AND settled_at IS NULL"
+                "SELECT COALESCE(SUM(COALESCE(filled_contracts, 0) * "
+                "COALESCE(avg_fill_price_cents, 0) / 100.0), 0) "
+                "FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL"
+            )
+            return float(cur.fetchone()[0])
+
+    def fav_pilot_live_token_ids(self) -> set:
+        """Return every distinct ``token_id`` ever used by a ``mode='live'``
+        pilot decision (issue #1554).
+
+        These are real wallet holdings that the existing live-trading
+        machinery must never touch: ``order_manager.py``'s wallet
+        reconciliation (``reconcile_wallet_to_db``, ``_wallet_held_positions``,
+        ``reconcile_timeout_fills``) must ignore them entirely (never insert
+        a ``trades`` row for them, never flag them as orphans), and nothing
+        downstream of ``open_positions``/live_trades.jsonl (take-profit,
+        stop-loss, forced-exit, METAR exits) can act on them because the
+        pilot never writes either store -- pilot positions are held to
+        settlement; Polymarket's auto-redeem handles payout.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT DISTINCT token_id FROM fav_pilot_orders "
+                "WHERE mode='live' AND token_id IS NOT NULL"
+            )
+            return {row[0] for row in cur.fetchall()}
+
+    def fav_pilot_live_realized_pnl_usd(self, day: str) -> float:
+        """Sum settled ``mode='live'`` pilot PnL for *day* (``YYYY-MM-DD``,
+        UTC) -- the ``FAV_PILOT_DAILY_LOSS_LIMIT_USD`` kill switch's
+        realized-loss check (issue #1554). Only settled rows
+        (``settled_at IS NOT NULL``) count -- an open/unsettled live
+        position's unrealized mark is never part of this check, matching
+        the issue's "realized losses only" wording.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT COALESCE(SUM(pnl_usd), 0) FROM fav_pilot_orders "
+                "WHERE mode='live' AND settled_at IS NOT NULL AND substr(settled_at,1,10)=?",
+                (day,),
             )
             return float(cur.fetchone()[0])
 

@@ -1815,3 +1815,128 @@ class TestPollRuns:
         db.record_poll_run("2026-07-30T13:56:00+00:00")
         mode = db._conn.execute("SELECT mode FROM poll_runs").fetchone()[0]
         assert mode == "paper"
+
+
+# ---------------------------------------------------------------------------
+# fav_pilot_orders live-execution helpers (issue #1554, epic #1558)
+# ---------------------------------------------------------------------------
+
+def _insert_pilot_row(db, ticker, mode="live", decision="entered", **overrides):
+    kwargs = dict(
+        decided_at="2026-12-05T12:00:00+00:00",
+        station="KORD",
+        ticker=ticker,
+        token_id=f"{ticker}-tok",
+        market_date="2026-12-05",
+        side="YES",
+        quoted_ask_cents=85,
+        mode=mode,
+        decision=decision,
+        stake_usd=5.0,
+        requested_contracts=5.0 / 0.85,
+    )
+    kwargs.update(overrides)
+    return db.insert_fav_pilot_order(**kwargs)
+
+
+class TestFavPilotLiveTokenIds:
+    def test_returns_live_token_ids_only(self):
+        db = _db()
+        _insert_pilot_row(db, "T-LIVE", mode="live", token_id="tok-live")
+        _insert_pilot_row(db, "T-PAPER", mode="paper", token_id="tok-paper")
+        assert db.fav_pilot_live_token_ids() == {"tok-live"}
+
+    def test_includes_skipped_live_rows_with_a_token_id(self):
+        db = _db()
+        _insert_pilot_row(
+            db, "T-SKIP", mode="live", decision="skipped",
+            skip_reason="insufficient_balance", token_id="tok-skip",
+            status=None, filled_contracts=None, avg_fill_price_cents=None,
+        )
+        assert db.fav_pilot_live_token_ids() == {"tok-skip"}
+
+    def test_empty_when_no_live_rows(self):
+        db = _db()
+        _insert_pilot_row(db, "T-PAPER", mode="paper")
+        assert db.fav_pilot_live_token_ids() == set()
+
+    def test_null_token_id_excluded(self):
+        db = _db()
+        _insert_pilot_row(db, "T-NOTOK", mode="live", token_id=None)
+        assert db.fav_pilot_live_token_ids() == set()
+
+
+class TestFavPilotLiveRealizedPnlUsd:
+    def test_sums_settled_live_rows_for_the_day(self):
+        db = _db()
+        row_id = _insert_pilot_row(db, "T-1", mode="live", status="filled",
+                                    filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05)
+        db.fav_pilot_settle_order(row_id, resolved_yes=False, won=False, pnl_usd=-5.05,
+                                   settled_at="2026-12-05T20:00:00+00:00")
+        assert db.fav_pilot_live_realized_pnl_usd("2026-12-05") == pytest.approx(-5.05)
+
+    def test_excludes_paper_rows(self):
+        db = _db()
+        row_id = _insert_pilot_row(db, "T-1", mode="paper", status="paper",
+                                    filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05)
+        db.fav_pilot_settle_order(row_id, resolved_yes=False, won=False, pnl_usd=-5.05,
+                                   settled_at="2026-12-05T20:00:00+00:00")
+        assert db.fav_pilot_live_realized_pnl_usd("2026-12-05") == 0.0
+
+    def test_excludes_unsettled_rows(self):
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="live", status="filled",
+                           filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05)
+        assert db.fav_pilot_live_realized_pnl_usd("2026-12-05") == 0.0
+
+    def test_excludes_other_days(self):
+        db = _db()
+        row_id = _insert_pilot_row(db, "T-1", mode="live", status="filled",
+                                    filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05)
+        db.fav_pilot_settle_order(row_id, resolved_yes=False, won=False, pnl_usd=-5.05,
+                                   settled_at="2026-12-04T20:00:00+00:00")
+        assert db.fav_pilot_live_realized_pnl_usd("2026-12-05") == 0.0
+
+    def test_no_rows_returns_zero(self):
+        db = _db()
+        assert db.fav_pilot_live_realized_pnl_usd("2026-12-05") == 0.0
+
+
+class TestFavPilotOpenExposureUsdUsesFilledStake:
+    def test_full_fill_counts_full_stake(self):
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="live", status="filled",
+                           filled_contracts=5.882352941176471, avg_fill_price_cents=85,
+                           stake_usd=5.0, fee_usd=0.05)
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(5.0)
+
+    def test_partial_fill_counts_only_filled_portion(self):
+        db = _db()
+        # Requested stake 5.0 @ 85c = 5.882... contracts; only half filled.
+        _insert_pilot_row(db, "T-1", mode="live", status="partial",
+                           filled_contracts=2.941176470588235, avg_fill_price_cents=85,
+                           stake_usd=5.0, fee_usd=0.025)
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(2.5)
+
+    def test_unfilled_fill_counts_zero(self):
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="live", status="unfilled",
+                           filled_contracts=0.0, avg_fill_price_cents=None,
+                           stake_usd=5.0, fee_usd=0.0)
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(0.0)
+
+    def test_paper_fill_unchanged(self):
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="paper", status="paper",
+                           filled_contracts=5.882352941176471, avg_fill_price_cents=85,
+                           stake_usd=5.0, fee_usd=0.05)
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(5.0)
+
+    def test_settled_rows_excluded(self):
+        db = _db()
+        row_id = _insert_pilot_row(db, "T-1", mode="live", status="filled",
+                                    filled_contracts=5.882352941176471, avg_fill_price_cents=85,
+                                    stake_usd=5.0, fee_usd=0.05)
+        db.fav_pilot_settle_order(row_id, resolved_yes=True, won=True, pnl_usd=1.0,
+                                   settled_at="2026-12-05T20:00:00+00:00")
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(0.0)

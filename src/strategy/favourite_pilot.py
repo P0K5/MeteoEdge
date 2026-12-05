@@ -47,10 +47,25 @@ weather taker rate, issue #1544, via
 fee constant #1545 scored against). ``skipped`` rows are recorded too, with
 ``skip_reason`` set and no order-fill fields populated.
 
-**live mode.** Not implemented by this issue: ``FAV_PILOT_MODE=live``
-behaves identically to ``off`` (zero rows, zero orders) and logs one
-WARNING per process so an operator who sets it early notices nothing is
-happening yet.
+**live mode (issue #1554).** ``FAV_PILOT_MODE=live`` places a real
+immediate-or-cancel BUY order (``LiveTrader.place_ioc_buy``, FAK) for each
+``entered`` decision, after the same cap checks plus two live-only safety
+checks (wallet balance, market minimum order size) -- any failure is
+recorded as a normal ``skipped`` decision with the matching ``skip_reason``,
+exactly like a cap failure. ``run_favourite_pilot`` requires a ``live_trader``
+(the same ``LiveTrader``/CLOB client the main bot's own ``--live`` mode
+uses) to do anything in live mode -- if the bot process itself is not
+running with ``--live`` (so no ``LiveTrader`` exists), live mode behaves
+like ``off`` and logs one WARNING per process, same latch pattern as the
+pre-#1554 "not implemented yet" placeholder. A daily realized-loss kill
+switch (``FAV_PILOT_DAILY_LOSS_LIMIT_USD``) is checked before every live
+order and after every settle run; tripping it sets ``FAV_PILOT_MODE=off``,
+records ``FAV_PILOT_KILL_SWITCH_TRIPPED_AT``/``_REASON`` in ``bot_config``,
+and writes a ``guardrail_events`` row. Pilot live positions are isolated
+from the existing live-trading machinery by construction: this module never
+calls ``db.insert_trade()``/``db.open_position()``, and
+``src.execution.order_manager``'s wallet reconciliation explicitly excludes
+every ``mode='live'`` pilot ``token_id`` (``Database.fav_pilot_live_token_ids``).
 
 **Settlement.** ``settle_pilot_orders(db)`` is called from the existing
 daily settle job (``src.scripts.settle``, same timer as
@@ -71,6 +86,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from src.config import CONFIG_DEFAULTS, SNAPSHOTS_JSONL, get_live_config
+from src.data.polymarket import get_orderbook
 from src.scripts.favourite_rule_eval import (
     DEFAULT_DB_PATH,
     DEFAULT_FEE_RATE,
@@ -96,9 +112,24 @@ CAP_CITY_DAY = "cap_city_day"
 CAP_DAILY = "cap_daily"
 CAP_EXPOSURE = "cap_exposure"
 
-#: Module-level latch so the FAV_PILOT_MODE=live "not implemented yet"
-#: WARNING is logged once per process, not once per poll.
-_warned_live_mode = False
+#: Live-only pre-order safety-check skip reasons (issue #1554), checked
+#: after the three caps above (same "skip with a reason, never place the
+#: order" mechanism -- a permanent decision via UNIQUE(ticker), exactly
+#: like a cap skip).
+SKIP_INSUFFICIENT_BALANCE = "insufficient_balance"
+SKIP_BELOW_MIN_ORDER_SIZE = "below_min_order_size"
+SKIP_NO_TOKEN_ID = "no_token_id"
+
+#: guardrail_events event_type for the daily-loss kill switch (issue #1554).
+KILL_SWITCH_EVENT_TYPE = "fav_pilot_kill_switch"
+
+#: Module-level latch (issue #1554) so the "FAV_PILOT_MODE=live but no
+#: live_trader is available this process" WARNING is logged once per
+#: process, not once per poll. Replaces the pre-#1554 "live mode isn't
+#: implemented at all" placeholder latch, now that live mode IS
+#: implemented but still requires the bot's own --live LiveTrader to do
+#: anything.
+_warned_live_no_trader = False
 
 
 def select_qualifying_side(
@@ -127,20 +158,151 @@ def select_qualifying_side(
     return max(candidates, key=lambda c: c[1])
 
 
-def run_favourite_pilot(snapshots: "list[dict]", db, poll_ts: "str | None" = None) -> None:
+def run_favourite_pilot(
+    snapshots: "list[dict]", db, poll_ts: "str | None" = None, live_trader=None,
+) -> None:
     """Evaluate this poll's bracket rows against the H4 favourite-rule pilot.
 
     Isolated by design (issue #1553): any failure is logged here and never
     raised into ``src.scripts.run.poll_once``'s main loop.
+
+    ``live_trader`` (issue #1554): the SAME ``LiveTrader`` instance the
+    main bot's own ``--live`` mode uses (same CLOB client, same wallet).
+    Only consulted when ``FAV_PILOT_MODE=live`` -- ``None`` in paper/off
+    mode has no effect. If ``FAV_PILOT_MODE=live`` but ``live_trader`` is
+    ``None`` (the bot process itself is not running with ``--live``), live
+    mode behaves exactly like ``off``.
     """
     try:
-        _run_favourite_pilot(snapshots, db, poll_ts)
+        _run_favourite_pilot(snapshots, db, poll_ts, live_trader)
     except Exception:
         log.exception("[favourite_pilot] poll failed -- isolated, not raised")
 
 
-def _run_favourite_pilot(snapshots: "list[dict]", db, poll_ts: "str | None") -> None:
-    global _warned_live_mode
+def _maybe_trip_kill_switch(db, live_cfg: dict, now_iso: str) -> bool:
+    """Trip the daily realized-loss kill switch if today's settled
+    ``mode='live'`` pilot PnL is at or below ``-FAV_PILOT_DAILY_LOSS_LIMIT_USD``
+    (issue #1554, amended by design spec #1559).
+
+    Called both after every settle run (``settle_pilot_orders``) and before
+    every live order placement (this module's live branch) -- only REALIZED
+    losses count, never an unrealized mark-to-market.
+
+    On trip: sets ``FAV_PILOT_MODE=off``, records
+    ``FAV_PILOT_KILL_SWITCH_TRIPPED_AT`` (UTC ISO) and
+    ``FAV_PILOT_KILL_SWITCH_REASON`` in ``bot_config`` (plain keys, not
+    ``CONFIG_DEFAULTS``/``_CONFIG_META`` -- the dashboard Config tab has no
+    "read-only" field support yet, so per #1559's amendment these are
+    informational-only, read directly from ``bot_config`` rather than
+    exposed as a tunable), and writes one ``guardrail_events`` row.
+    Per #1559: these two keys are NEVER cleared on a later re-enable --
+    only a fresh trip overwrites them.
+
+    Returns True if the pilot is (now, or already) in a tripped-off state
+    for today's realized loss -- the caller should not place/decide any
+    further live orders this call.
+    """
+    limit = float(
+        live_cfg.get("FAV_PILOT_DAILY_LOSS_LIMIT_USD", CONFIG_DEFAULTS["FAV_PILOT_DAILY_LOSS_LIMIT_USD"])
+    )
+    today = str(now_iso)[:10]
+    try:
+        realized = db.fav_pilot_live_realized_pnl_usd(today)
+    except Exception:
+        log.exception("[favourite_pilot] kill-switch PnL check failed -- treating as not tripped")
+        return False
+
+    if realized > -limit:
+        return False
+
+    if db.get_config("FAV_PILOT_MODE") == MODE_OFF:
+        # Already off (either a prior trip today, or the operator turned it
+        # off themselves) -- don't re-log/re-trip within the same call chain.
+        return True
+
+    reason = f"daily_loss_limit: {realized:.2f} <= -{limit:.2f}"
+    db.set_config("FAV_PILOT_MODE", MODE_OFF)
+    db.set_config("FAV_PILOT_KILL_SWITCH_TRIPPED_AT", now_iso)
+    db.set_config("FAV_PILOT_KILL_SWITCH_REASON", reason)
+    try:
+        db.log_guardrail_event(now_iso, "GLOBAL", KILL_SWITCH_EVENT_TYPE, realized, -limit, ticker=reason[:200])
+    except Exception:
+        log.exception("[favourite_pilot] kill-switch guardrail_event write failed")
+    log.error("[favourite_pilot] KILL SWITCH TRIPPED -- %s -- FAV_PILOT_MODE set to 'off'", reason)
+    return True
+
+
+def _place_live_order(
+    live_trader,
+    token_id: "str | None",
+    ask_cents: int,
+    stake_usd: float,
+    max_slippage_cents: int,
+    requested_contracts: "float | None",
+) -> dict:
+    """Run issue #1554's live-only pre-order safety checks and, if they all
+    pass, place the IOC buy.
+
+    Returns either ``{"skip_reason": ...}`` (no order attempted -- caller
+    records a normal ``skipped`` decision) or the fill-result dict to merge
+    straight into ``insert_fav_pilot_order``'s kwargs (``order_id``,
+    ``status``, ``filled_contracts``, ``avg_fill_price_cents``, ``fee_usd``).
+    Never raises -- every branch degrades to a skip reason or an
+    ``error``-status fill rather than propagating.
+    """
+    if not token_id:
+        return {"skip_reason": SKIP_NO_TOKEN_ID}
+    if requested_contracts is None or requested_contracts <= 0:
+        return {"skip_reason": SKIP_BELOW_MIN_ORDER_SIZE}
+
+    try:
+        balance = live_trader.get_usdc_balance()
+    except Exception:
+        log.exception("[favourite_pilot] wallet balance check failed -- skipping live entry")
+        return {"skip_reason": SKIP_INSUFFICIENT_BALANCE}
+    if balance < stake_usd:
+        return {"skip_reason": SKIP_INSUFFICIENT_BALANCE}
+
+    try:
+        ob = get_orderbook(token_id)
+        min_order_size = float(ob.get("min_order_size") or 0.0)
+    except Exception:
+        log.exception("[favourite_pilot] orderbook/min-order-size check failed -- skipping live entry")
+        return {"skip_reason": SKIP_BELOW_MIN_ORDER_SIZE}
+    if min_order_size > 0 and requested_contracts < min_order_size:
+        return {"skip_reason": SKIP_BELOW_MIN_ORDER_SIZE}
+
+    limit_cents = min(99, int(ask_cents) + int(max_slippage_cents))
+    try:
+        fill = live_trader.place_ioc_buy(token_id, limit_cents, stake_usd)
+    except Exception as e:
+        # place_ioc_buy() already catches its own exceptions and returns
+        # status='error' -- this is belt-and-suspenders only (issue #1554's
+        # own acceptance criterion: "an exception records status='error'
+        # and does not crash the poll loop").
+        log.exception("[favourite_pilot] place_ioc_buy raised unexpectedly")
+        fill = {"order_id": None, "status": "error", "filled_contracts": 0.0,
+                "avg_fill_price_cents": None, "error": str(e)}
+
+    filled_contracts = fill.get("filled_contracts") or 0.0
+    avg_fill_price_cents = fill.get("avg_fill_price_cents")
+    fee_usd = (
+        filled_contracts * fee_fraction(avg_fill_price_cents / 100.0, DEFAULT_FEE_RATE)
+        if filled_contracts and avg_fill_price_cents is not None else 0.0
+    )
+    return {
+        "order_id": fill.get("order_id"),
+        "status": fill.get("status") or "error",
+        "filled_contracts": filled_contracts,
+        "avg_fill_price_cents": avg_fill_price_cents,
+        "fee_usd": fee_usd,
+    }
+
+
+def _run_favourite_pilot(
+    snapshots: "list[dict]", db, poll_ts: "str | None", live_trader=None,
+) -> None:
+    global _warned_live_no_trader
 
     if db is None or not snapshots:
         return
@@ -148,20 +310,22 @@ def _run_favourite_pilot(snapshots: "list[dict]", db, poll_ts: "str | None") -> 
     live = get_live_config(db)
     mode = live.get("FAV_PILOT_MODE", CONFIG_DEFAULTS["FAV_PILOT_MODE"])
 
-    if mode == MODE_LIVE:
-        if not _warned_live_mode:
+    if mode == MODE_LIVE and live_trader is None:
+        if not _warned_live_no_trader:
             log.warning(
-                "[favourite_pilot] FAV_PILOT_MODE=live is not implemented yet "
-                "(issue #1554) -- behaving exactly like 'off': zero rows "
-                "written, no orders placed"
+                "[favourite_pilot] FAV_PILOT_MODE=live but no live_trader is "
+                "available this process (the bot itself is not running with "
+                "--live) -- behaving exactly like 'off': zero rows written, "
+                "no orders placed"
             )
-            _warned_live_mode = True
+            _warned_live_no_trader = True
         return
 
-    if mode != MODE_PAPER:
+    if mode not in (MODE_PAPER, MODE_LIVE):
         # 'off' (default) or any unrecognised value: zero rows, zero
         # behaviour change.
         return
+    live_execution = mode == MODE_LIVE
 
     lo_cents = int(live.get("FAV_PILOT_ASK_MIN_CENTS", CONFIG_DEFAULTS["FAV_PILOT_ASK_MIN_CENTS"]))
     hi_cents = int(live.get("FAV_PILOT_ASK_MAX_CENTS", CONFIG_DEFAULTS["FAV_PILOT_ASK_MAX_CENTS"]))
@@ -171,10 +335,21 @@ def _run_favourite_pilot(snapshots: "list[dict]", db, poll_ts: "str | None") -> 
     max_open_exposure = float(
         live.get("FAV_PILOT_MAX_OPEN_EXPOSURE_USD", CONFIG_DEFAULTS["FAV_PILOT_MAX_OPEN_EXPOSURE_USD"])
     )
+    max_slippage_cents = int(
+        live.get("FAV_PILOT_MAX_SLIPPAGE_CENTS", CONFIG_DEFAULTS["FAV_PILOT_MAX_SLIPPAGE_CENTS"])
+    )
 
     decided_tickers = db.fav_pilot_decided_tickers()
+    kill_switch_tripped = False
 
     for row in snapshots:
+        if live_execution and kill_switch_tripped:
+            # Stop deciding anything else this poll -- leave remaining
+            # qualifying tickers UNDECIDED (not a permanent 'skipped' row)
+            # so they're reconsidered once the pilot is live/paper again,
+            # rather than burning the market forever on an outage that has
+            # nothing to do with that specific market.
+            break
         if (row.get("direction") or "high") != "high":
             continue
         ticker = row.get("ticker")
@@ -210,7 +385,6 @@ def _run_favourite_pilot(snapshots: "list[dict]", db, poll_ts: "str | None") -> 
 
         p = ask_cents / 100.0
         requested_contracts = stake_usd / p if p > 0 else None
-        decision = "skipped" if skip_reason else "entered"
 
         kwargs: dict = dict(
             decided_at=decided_at,
@@ -222,13 +396,14 @@ def _run_favourite_pilot(snapshots: "list[dict]", db, poll_ts: "str | None") -> 
             bracket_high=row.get("bracket_high"),
             side=side,
             quoted_ask_cents=ask_cents,
-            mode=MODE_PAPER,
-            decision=decision,
+            mode=mode,
+            decision="skipped" if skip_reason else "entered",
             skip_reason=skip_reason,
             stake_usd=stake_usd,
             requested_contracts=requested_contracts,
         )
-        if decision == "entered":
+
+        if skip_reason is None and not live_execution:
             filled_contracts = requested_contracts
             fee_usd = (
                 filled_contracts * fee_fraction(p, DEFAULT_FEE_RATE)
@@ -240,6 +415,18 @@ def _run_favourite_pilot(snapshots: "list[dict]", db, poll_ts: "str | None") -> 
                 avg_fill_price_cents=ask_cents,
                 fee_usd=fee_usd,
             )
+        elif skip_reason is None and live_execution:
+            if _maybe_trip_kill_switch(db, live, decided_at):
+                kill_switch_tripped = True
+                break  # this ticker is left undecided too -- see note above
+            live_result = _place_live_order(
+                live_trader, token_id, ask_cents, stake_usd, max_slippage_cents, requested_contracts,
+            )
+            if "skip_reason" in live_result:
+                kwargs["decision"] = "skipped"
+                kwargs["skip_reason"] = live_result["skip_reason"]
+            else:
+                kwargs.update(live_result)
 
         db.insert_fav_pilot_order(**kwargs)
         # Keep this poll's own view in sync -- guards against a duplicate
@@ -302,6 +489,16 @@ def settle_pilot_orders(
         "[favourite_pilot] settle: %d settled this run, %d still pending resolution",
         settled_now, pending,
     )
+
+    # Issue #1554: a settlement is the only place a live row's REALIZED PnL
+    # changes, so the daily-loss kill switch is checked here too (not just
+    # before each live order) -- a losing day's switch should trip right
+    # after settle.py runs, not wait for the next poll's live-entry attempt.
+    try:
+        _maybe_trip_kill_switch(db, get_live_config(db), now)
+    except Exception:
+        log.exception("[favourite_pilot] kill-switch check after settle failed")
+
     return {"settled": settled_now, "pending": pending}
 
 
@@ -588,7 +785,10 @@ def section(db, today) -> "tuple[list[str], dict]":
             reason = db.get_config("FAV_PILOT_KILL_SWITCH_REASON") or "unknown reason"
             kill_switch_line = f"tripped at {kill_switch_tripped_at} ({reason})"
         else:
-            kill_switch_line = "n/a -- pending #1554 (kill switch not implemented yet)"
+            # Issue #1554 implements the kill switch -- "n/a" here means
+            # never tripped, not "not implemented yet" (the pre-#1554 state
+            # this message used to describe).
+            kill_switch_line = "n/a -- never tripped"
         lines.append(f"  Mode: {mode} (since {mode_changed_at}); kill switch: {kill_switch_line}")
 
         # Decided / entered / skipped -- today and all-time, skip_reason breakdown.

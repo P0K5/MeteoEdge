@@ -1,4 +1,5 @@
-"""Tests for the H4 favourite-rule pilot engine (issue #1553, epic #1558).
+"""Tests for the H4 favourite-rule pilot engine (issues #1553 + #1554, epic
+#1558).
 
 Covers the acceptance criteria verbatim:
 - FAV_PILOT_MODE=off (default) -> zero rows, zero behaviour change.
@@ -6,8 +7,14 @@ Covers the acceptance criteria verbatim:
   entries when every cap is effectively unlimited.
 - caps enforced in order (cap_city_day -> cap_daily -> cap_exposure), with
   correct skip reasons; a skipped market is never entered later.
-- live mode places no orders.
+- live mode with no live_trader available behaves like off (zero orders).
+- live mode with a mocked LiveTrader: safety checks, fill recording
+  (filled/partial/unfilled/rejected/error), the daily-loss kill switch.
 - settle_pilot_orders: win / loss / still-unresolved / idempotent.
+
+Live-mode order-placement/fill/kill-switch tests live in
+test_favourite_pilot_live.py (issue #1554) -- this file keeps #1553's
+paper-mode coverage plus the "no live_trader" degrade-to-off case.
 """
 from __future__ import annotations
 
@@ -72,11 +79,12 @@ def _all_fav_pilot_rows(db: Database) -> "dict[str, dict]":
 
 @pytest.fixture(autouse=True)
 def _reset_live_mode_warning_latch():
-    """FAV_PILOT_MODE=live's one-warning-per-process latch must not leak
-    its logged-once state across tests."""
-    favourite_pilot._warned_live_mode = False
+    """FAV_PILOT_MODE=live's "no live_trader available" one-warning-per-
+    process latch (issue #1554) must not leak its logged-once state
+    across tests."""
+    favourite_pilot._warned_live_no_trader = False
     yield
-    favourite_pilot._warned_live_mode = False
+    favourite_pilot._warned_live_no_trader = False
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +333,10 @@ class TestCapExposure:
 
 
 # ---------------------------------------------------------------------------
-# FAV_PILOT_MODE=live -- not implemented by this issue, behaves like off
+# FAV_PILOT_MODE=live with NO live_trader available -- behaves like off
+# (issue #1554: live mode only actually places orders when the bot process
+# itself is running with --live; see test_favourite_pilot_live.py for the
+# "a live_trader IS available" behaviour).
 # ---------------------------------------------------------------------------
 
 class TestLiveMode:
@@ -335,11 +346,11 @@ class TestLiveMode:
         run_favourite_pilot([_row("TICK-A", yes_ask=85, no_ask=15)], db, poll_ts="2026-12-05T12:00:00+00:00")
         assert db.fav_pilot_decided_tickers() == set()
 
-    def test_live_mode_never_calls_a_live_trader(self):
-        """favourite_pilot never imports/references a LiveTrader at all in
-        this issue (#1554 is live execution) -- this test pins that: a
-        mocked LiveTrader-shaped object is never touched regardless of
-        FAV_PILOT_MODE."""
+    def test_live_mode_never_calls_a_live_trader_when_none_is_passed(self):
+        """No live_trader argument (the default) -- FAV_PILOT_MODE=live must
+        still behave exactly like off: zero rows, and a mocked
+        LiveTrader-shaped object that was never even passed in is (trivially)
+        never touched."""
         db = _db()
         _set(db, FAV_PILOT_MODE="live")
         mock_live_trader = MagicMock()

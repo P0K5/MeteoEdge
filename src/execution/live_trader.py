@@ -13,6 +13,7 @@ from py_clob_client_v2.clob_types import (
     CreateOrderOptions,
     OrderArgs,
     OrderPayload,
+    OrderType,
     TradeParams,
 )
 
@@ -124,6 +125,98 @@ class LiveTrader:
                 )
 
         return order_id
+
+    def place_ioc_buy(self, token_id: str, limit_price_cents: int, size_usdc: float) -> dict:
+        """Place an immediate-or-cancel BUY limit order for the H4 favourite-
+        rule pilot (issue #1554). Returns a fill-result dict; never writes to
+        ``trades``/``open_positions`` and never raises.
+
+        **Order type: FAK, not FOK.** Both are supported by the installed
+        ``py_clob_client_v2`` for a V2 limit order (``OrderArgsV2`` built via
+        ``create_order()``): ``clob_types.OrderType`` defines
+        ``GTC``/``FOK``/``GTD``/``FAK``, and ``create_and_post_order()`` /
+        ``post_order()`` pass ``order_type`` straight through to the exchange
+        payload (``order_to_json_v2``'s ``orderType`` field) with no
+        limit-vs-market restriction -- the only ``order_type`` guard in
+        ``post_order()`` is "post_only is not supported for FOK/FAK", which
+        does not apply here (``post_only`` is never set). FAK (fill-and-kill:
+        a partial fill is allowed, the unmatched remainder is cancelled by
+        the exchange) is required rather than FOK (fill-or-kill: all-or-
+        nothing) because issue #1554's own acceptance criteria require a
+        partial fill to count toward exposure/PnL -- FOK can never partially
+        fill, so it would silently convert every partial-liquidity fill into
+        a full cancel ("unfilled") and understate what's actually achievable.
+        Either way the order never rests on the book (the issue's "stake/
+        limit contracts" requirement).
+
+        Args:
+            token_id: the chosen side's CLOB token id.
+            limit_price_cents: integer cents, e.g. quoted ask + slippage cap.
+            size_usdc: stake in USD -- converted to contracts at the limit
+                price (same ``round(size_usdc / price, 2)`` convention as
+                ``place_order``).
+
+        Returns:
+            dict with keys ``order_id`` (str or None), ``status``
+            (``"filled"``/``"partial"``/``"unfilled"``/``"rejected"``/
+            ``"error"``), ``filled_contracts`` (float), ``avg_fill_price_cents``
+            (float or None), and ``error`` (str or None, set only on
+            ``"error"``/``"rejected"``).
+        """
+        try:
+            price = round(limit_price_cents / 100, 4)
+            size = round(size_usdc / price, 2) if price > 0 else 0.0
+            if size <= 0:
+                return {
+                    "order_id": None, "status": "rejected",
+                    "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                    "error": f"non-positive order size ({size}) for price {price}",
+                }
+            args = OrderArgs(token_id=token_id, price=price, size=size, side="BUY")
+            options = self._order_options(token_id)
+            resp = self.client.create_and_post_order(args, options, order_type=OrderType.FAK)
+        except Exception as e:
+            log.exception("[pilot-live] place_ioc_buy failed for token %s...", token_id[:14])
+            return {
+                "order_id": None, "status": "error",
+                "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                "error": str(e),
+            }
+
+        order_id = (resp or {}).get("orderID") or (resp or {}).get("id")
+        if not order_id:
+            log.warning("[pilot-live] order rejected for token %s...: %s", token_id[:14], resp)
+            return {
+                "order_id": None, "status": "rejected",
+                "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                "error": f"no order id in response: {resp}",
+            }
+
+        try:
+            filled_contracts = self.get_order_fill_size(order_id)
+            fill_cost_usd = self.get_order_fill_cost_usd(order_id)
+        except Exception as e:
+            # get_order_fill_size/get_order_fill_cost_usd already catch their
+            # own exceptions and return 0.0 -- this is belt-and-suspenders
+            # only, matching the "never raise" contract.
+            log.warning("[pilot-live] fill lookup failed for order %s...: %s", order_id[:12], e)
+            filled_contracts, fill_cost_usd = 0.0, 0.0
+
+        if filled_contracts <= 0:
+            return {
+                "order_id": order_id, "status": "unfilled",
+                "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                "error": None,
+            }
+
+        avg_fill_price_cents = round((fill_cost_usd / filled_contracts) * 100, 4)
+        status = "filled" if filled_contracts >= size - 1e-6 else "partial"
+        return {
+            "order_id": order_id, "status": status,
+            "filled_contracts": filled_contracts,
+            "avg_fill_price_cents": avg_fill_price_cents,
+            "error": None,
+        }
 
     def sell_position(self, token_id: str, shares: float) -> tuple[str, int]:
         """Sell NO tokens at the current best bid price.

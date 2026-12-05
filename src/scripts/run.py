@@ -697,16 +697,20 @@ def poll_once(
     # only -- scan_decisions and the Edge tab are untouched.
     _write_bracket_evaluations(snapshots, has_live_trader=live_trader is not None)
 
-    # H4 favourite-rule pilot engine (issue #1553, epic #1558) -- paper mode
-    # only until #1554 ships live execution. FAV_PILOT_MODE defaults to
-    # 'off', so this is a zero-behaviour-change no-op until an operator
-    # opts in from the dashboard Config tab. Isolated like the heartbeat
-    # above: a failure here must never block the rest of the poll, and
-    # run_favourite_pilot() already never raises on its own -- this is a
-    # second, belt-and-suspenders guard.
+    # H4 favourite-rule pilot engine (issue #1553 paper mode, issue #1554
+    # live execution, epic #1558). FAV_PILOT_MODE defaults to 'off', so this
+    # is a zero-behaviour-change no-op until an operator opts in from the
+    # dashboard Config tab. Isolated like the heartbeat above: a failure
+    # here must never block the rest of the poll, and run_favourite_pilot()
+    # already never raises on its own -- this is a second, belt-and-
+    # suspenders guard. ``live_trader`` is the SAME LiveTrader/CLOB client
+    # this poll's own live-trading loop uses below -- FAV_PILOT_MODE=live
+    # only actually places orders when the bot process itself is running
+    # with --live (live_trader is not None); otherwise it behaves like
+    # 'off' (see favourite_pilot.py's own warning for that case).
     if db is not None:
         try:
-            run_favourite_pilot(snapshots, db, poll_ts=ts)
+            run_favourite_pilot(snapshots, db, poll_ts=ts, live_trader=live_trader)
         except Exception:
             log.warning("[run] favourite pilot failed", exc_info=True)
 
