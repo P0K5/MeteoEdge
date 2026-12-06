@@ -34,6 +34,7 @@ for _name in (
     "OrderArgs",
     "OpenOrderParams",
     "OrderPayload",
+    "OrderType",
     "TradeParams",
 ):
     setattr(_clob_types_stub, _name, MagicMock)
@@ -2055,3 +2056,142 @@ class TestWalletPositionsFetchDedupeAndBackoff:
             om._wallet_held_positions()
 
         assert mock_get.call_count == 2
+
+
+# ===========================================================================
+# Pilot token exclusion (issue #1554): the H4 favourite-rule pilot's live
+# wallet holdings must never be touched by the existing live-trading
+# machinery -- never flagged as orphans, never inserted into trades/
+# open_positions, never sold.
+# ===========================================================================
+
+class TestWalletHeldHelpersExcludePilotTokens:
+    """_wallet_held_token_ids(db) / _wallet_held_positions(db) ignore any
+    token_id tracked by a mode='live' fav_pilot_orders row."""
+
+    def _db_with_pilot_tokens(self, tokens: set) -> MagicMock:
+        db = MagicMock()
+        db.fav_pilot_live_token_ids.return_value = tokens
+        return db
+
+    def test_wallet_held_token_ids_excludes_pilot_tokens(self, monkeypatch):
+        from src.execution import order_manager as om_mod
+        monkeypatch.setenv("POLYMARKET_DEPOSIT_WALLET", "0xwallet")
+        wallet_rows = [
+            {"token_id": "tok-pilot", "redeemable": False},
+            {"token_id": "tok-manual", "redeemable": False},
+        ]
+        db = self._db_with_pilot_tokens({"tok-pilot"})
+        with patch.object(om_mod, "_fetch_wallet_positions_raw", return_value=wallet_rows):
+            held = om_mod._wallet_held_token_ids(db)
+        assert held == {"tok-manual"}
+
+    def test_wallet_held_token_ids_no_db_excludes_nothing(self, monkeypatch):
+        from src.execution import order_manager as om_mod
+        monkeypatch.setenv("POLYMARKET_DEPOSIT_WALLET", "0xwallet")
+        wallet_rows = [{"token_id": "tok-pilot", "redeemable": False}]
+        with patch.object(om_mod, "_fetch_wallet_positions_raw", return_value=wallet_rows):
+            held = om_mod._wallet_held_token_ids(None)
+        assert held == {"tok-pilot"}
+
+    def test_wallet_held_positions_excludes_pilot_tokens(self, monkeypatch):
+        from src.execution import order_manager as om_mod
+        monkeypatch.setenv("POLYMARKET_DEPOSIT_WALLET", "0xwallet")
+        wallet_rows = [
+            {"token_id": "tok-pilot", "redeemable": False, "current_size": 5.0, "avg_price": 0.85},
+            {"token_id": "tok-manual", "redeemable": False, "current_size": 3.0, "avg_price": 0.80},
+        ]
+        db = self._db_with_pilot_tokens({"tok-pilot"})
+        with patch.object(om_mod, "_fetch_wallet_positions_raw", return_value=wallet_rows):
+            positions = om_mod._wallet_held_positions(db)
+        assert [p["asset_id"] for p in positions] == ["tok-manual"]
+
+    def test_pilot_live_token_ids_lookup_failure_excludes_nothing(self, monkeypatch):
+        """A failed lookup degrades to 'exclude nothing' (the pre-#1554
+        behaviour), never raises."""
+        from src.execution import order_manager as om_mod
+        monkeypatch.setenv("POLYMARKET_DEPOSIT_WALLET", "0xwallet")
+        wallet_rows = [{"token_id": "tok-x", "redeemable": False}]
+        db = MagicMock()
+        db.fav_pilot_live_token_ids.side_effect = RuntimeError("db error")
+        with patch.object(om_mod, "_fetch_wallet_positions_raw", return_value=wallet_rows):
+            held = om_mod._wallet_held_token_ids(db)
+        assert held == {"tok-x"}
+
+
+class TestReconcileWalletToDbExcludesPilotTokens:
+    """reconcile_wallet_to_db must never flag a pilot live token as an
+    orphan, and never insert a trades/open_positions row for it."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_om(self):
+        self.om = _make_om()
+
+    def test_pilot_live_token_never_inserted_or_flagged(self, monkeypatch, caplog):
+        """End-to-end through the REAL _wallet_held_positions(db) -- a wallet
+        holding that is entirely a pilot live token never reaches case 1-4
+        of reconcile_wallet_to_db's own orphan-recovery logic at all."""
+        import logging
+        from src.execution import order_manager as om_mod
+
+        token = "tok-pilot-live"
+        monkeypatch.setenv("POLYMARKET_DEPOSIT_WALLET", "0xwallet")
+        db = MagicMock()
+        db.get_open_positions.return_value = []
+        db.fav_pilot_live_token_ids.return_value = {token}
+        wallet_rows = [{"token_id": token, "redeemable": False, "current_size": 5.88, "avg_price": 0.85}]
+
+        with patch.object(om_mod, "_fetch_wallet_positions_raw", return_value=wallet_rows), \
+             caplog.at_level(logging.WARNING, logger="src.execution.order_manager"):
+            self.om.reconcile_wallet_to_db(db=db)
+
+        db.insert_trade.assert_not_called()
+        db.open_position.assert_not_called()
+        orphan_warnings = [r for r in caplog.records if "no JSONL history" in r.getMessage()]
+        assert orphan_warnings == []
+
+
+class TestLoadOpenPositionsExcludesPilotTokens:
+    """_load_open_no_positions / _load_open_all_positions (feeding
+    check_take_profit_exits and position_tracker.py's snapshot/stop-loss/
+    forced-exit logic) never return a mode='live' pilot token_id, even if
+    it somehow had an open_positions row (defense-in-depth -- pilot never
+    writes open_positions in practice, issue #1554)."""
+
+    def test_load_open_no_positions_excludes_pilot_token(self):
+        from src.execution.order_manager import _load_open_no_positions
+        db = MagicMock()
+        db.get_open_positions.return_value = [
+            {"token_id": "tok-pilot", "no_token_id": "tok-pilot", "side": "NO"},
+            {"token_id": "tok-real", "no_token_id": "tok-real", "side": "NO"},
+        ]
+        db.fav_pilot_live_token_ids.return_value = {"tok-pilot"}
+        rows = _load_open_no_positions("2026-12-05", db=db)
+        assert [r["token_id"] for r in rows] == ["tok-real"]
+
+    def test_load_open_all_positions_excludes_pilot_token(self):
+        from src.execution.order_manager import _load_open_all_positions
+        db = MagicMock()
+        db.get_open_positions.return_value = [
+            {"token_id": "tok-pilot", "no_token_id": "tok-pilot", "side": "YES"},
+            {"token_id": "tok-real", "no_token_id": "tok-real", "side": "NO"},
+        ]
+        db.fav_pilot_live_token_ids.return_value = {"tok-pilot"}
+        rows = _load_open_all_positions("2026-12-05", db=db)
+        assert [r["token_id"] for r in rows] == ["tok-real"]
+
+    def test_check_take_profit_exits_never_sells_a_pilot_position(self):
+        """End-to-end: a pilot live token with an (artificial) open_positions
+        row is never sold by check_take_profit_exits."""
+        om = _make_om()
+        db = MagicMock()
+        db.get_open_positions.return_value = [{
+            "token_id": "tok-pilot", "no_token_id": "tok-pilot", "side": "NO",
+            "predicted_price": 90, "station": "KORD", "price_cents": 85,
+            "size_eur": 5.0, "bracket_low": 80.0, "bracket_high": 82.0,
+            "question": "", "ticker": "T-1",
+        }]
+        db.fav_pilot_live_token_ids.return_value = {"tok-pilot"}
+        live_trader = MagicMock()
+        om.check_take_profit_exits(live_trader, "2026-12-05T12:00:00+00:00", db=db)
+        live_trader.sell_position.assert_not_called()

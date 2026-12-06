@@ -142,11 +142,22 @@ def _load_open_no_positions(today: str, db=None) -> list:
 
     Reads from DB when available; falls back to live_trades.jsonl.
     A token is considered sold if any record with outcome='sold' exists for it today.
+
+    Issue #1554: pilot never writes ``open_positions``/live_trades.jsonl at
+    all, so this already can't return a pilot row in practice -- the
+    explicit ``_pilot_live_token_ids(db)`` filter below is defense-in-depth
+    (a single, shared guard point for every consumer of this function --
+    take-profit exits -- so a future regression elsewhere can't make a real
+    pilot wallet holding sellable through this path).
     """
     if db is not None:
         try:
             positions = db.get_open_positions()
-            return [p for p in positions if p.get("side") == "NO"]
+            pilot_tokens = _pilot_live_token_ids(db)
+            return [
+                p for p in positions
+                if p.get("side") == "NO" and (p.get("token_id") or p.get("no_token_id")) not in pilot_tokens
+            ]
         except Exception as e:
             log.warning("[positions] DB read failed: %s", e)
     # Fallback: existing JSONL path
@@ -184,10 +195,19 @@ def _load_open_all_positions(today: str, db=None) -> list:
 
     DB path returns all sides; JSONL fallback covers YES positions too by
     matching on either no_token_id or asset_id.
+
+    Issue #1554: same defense-in-depth pilot-token exclusion as
+    ``_load_open_no_positions`` above -- feeds position_tracker.py's
+    snapshot/stop-loss/forced-exit position_states.
     """
     if db is not None:
         try:
-            return db.get_open_positions()
+            positions = db.get_open_positions()
+            pilot_tokens = _pilot_live_token_ids(db)
+            return [
+                p for p in positions
+                if (p.get("token_id") or p.get("no_token_id")) not in pilot_tokens
+            ]
         except Exception as e:
             log.warning("[positions] DB read failed: %s", e)
     # Fallback: JSONL path covering both sides
@@ -332,7 +352,23 @@ def _record_sell_in_db(
             log.warning("[run] DB sell update failed for %s...: %s", str(order_id)[:12], e)
 
 
-def _wallet_held_token_ids() -> set:
+def _pilot_live_token_ids(db=None) -> set:
+    """Return ``db.fav_pilot_live_token_ids()``, or an empty set when *db*
+    is ``None`` or the lookup fails (issue #1554).
+
+    Never raises -- a failure here must degrade to "exclude nothing" (the
+    pre-#1554 behaviour) rather than break wallet reconciliation.
+    """
+    if db is None:
+        return set()
+    try:
+        return set(db.fav_pilot_live_token_ids() or set())
+    except Exception as e:
+        log.warning("[reconcile] fav_pilot_live_token_ids() lookup failed: %s -- not excluding pilot tokens", e)
+        return set()
+
+
+def _wallet_held_token_ids(db=None) -> set:
     """Return non-redeemable token_ids currently held in the wallet (size > 0.01).
 
     Used to reconcile timeout records against actual exchange state -- if a
@@ -350,23 +386,30 @@ def _wallet_held_token_ids() -> set:
     429 retry) lives in ``_fetch_wallet_positions_raw`` -- shared with
     ``_wallet_held_positions`` below so the two don't double-hit the endpoint
     within the same poll.
+
+    Issue #1554: *db*, when given, excludes any token_id held by a
+    ``mode='live'`` H4 favourite-rule pilot order -- those are real wallet
+    holdings this reconciliation path must never treat as an orphaned
+    manual/GTC position.
     """
     wallet = os.environ.get("POLYMARKET_DEPOSIT_WALLET", "")
     if not wallet:
         return set()
     try:
         data = _fetch_wallet_positions_raw(wallet)
+        pilot_tokens = _pilot_live_token_ids(db)
         return {
             str(row.get("token_id") or "")
             for row in data
             if row.get("token_id") and not row.get("redeemable")
+            and str(row.get("token_id") or "") not in pilot_tokens
         }
     except Exception as e:
         log.warning("[reconcile] wallet fetch failed: %s -- skipping reconciliation", e)
         return set()
 
 
-def _wallet_held_positions() -> list:
+def _wallet_held_positions(db=None) -> list:
     """Return full position data for non-redeemable wallet tokens (size > 0.01).
 
     Each entry is a dict with at least:
@@ -386,15 +429,21 @@ def _wallet_held_positions() -> list:
 
     Issue #1523: shares its HTTP fetch (cache + 429 retry) with
     ``_wallet_held_token_ids`` above via ``_fetch_wallet_positions_raw``.
+
+    Issue #1554: *db*, when given, excludes any ``mode='live'`` H4
+    favourite-rule pilot token_id -- see ``_wallet_held_token_ids`` above.
     """
     wallet = os.environ.get("POLYMARKET_DEPOSIT_WALLET", "")
     if not wallet:
         return []
     try:
         data = _fetch_wallet_positions_raw(wallet)
+        pilot_tokens = _pilot_live_token_ids(db)
         result = []
         for row in data:
             asset = str(row.get("token_id") or "")
+            if asset in pilot_tokens:
+                continue
             if not asset or row.get("redeemable"):
                 continue
             result.append({
@@ -588,7 +637,7 @@ class OrderManager:
         sources = rotated_sources(LIVE_TRADES_JSONL)
         if not sources:
             return
-        held = _wallet_held_token_ids()
+        held = _wallet_held_token_ids(db)
         if not held:
             return
 
@@ -687,7 +736,7 @@ class OrderManager:
         if db is None:
             return
 
-        positions = _wallet_held_positions()
+        positions = _wallet_held_positions(db)
         if not positions:
             return
 
