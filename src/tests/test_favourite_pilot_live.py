@@ -83,6 +83,17 @@ def _reset_warning_latch():
 
 
 @pytest.fixture(autouse=True)
+def _reset_unknown_stale_warned_ids():
+    """_unknown_stale_warned_ids is keyed by fav_pilot_orders.id, which
+    restarts at 1 in every test's fresh :memory: DB -- without a reset,
+    one test's stale-row id=1 warning leaks into the next test's
+    unrelated id=1 row and silently suppresses its own ERROR log."""
+    favourite_pilot._unknown_stale_warned_ids.clear()
+    yield
+    favourite_pilot._unknown_stale_warned_ids.clear()
+
+
+@pytest.fixture(autouse=True)
 def _mock_orderbook_min_size():
     """Default: every token's min_order_size is tiny (never blocks)."""
     with patch("src.strategy.favourite_pilot.get_orderbook", return_value={"min_order_size": 0.01}) as m:
@@ -446,3 +457,234 @@ class TestKillSwitch:
         assert "FAV_PILOT_KILL_SWITCH_REASON" not in CONFIG_DEFAULTS
         assert "FAV_PILOT_KILL_SWITCH_TRIPPED_AT" not in _CONFIG_META
         assert "FAV_PILOT_KILL_SWITCH_REASON" not in _CONFIG_META
+
+
+# ---------------------------------------------------------------------------
+# No overlap with the main live book (issue #1554, amended 2026-12-06, pt 3)
+# ---------------------------------------------------------------------------
+
+class TestMainBookOverlapSkip:
+    def test_skips_when_main_book_has_open_position_for_token(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        with patch.object(db, "get_open_position_by_token", return_value=[{"token_id": "TICK-A-yes-tok"}]):
+            run_favourite_pilot(
+                [_row("TICK-A", yes_ask=85, no_ask=15)], db,
+                poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+            )
+        row = _all_fav_pilot_rows(db)["TICK-A"]
+        assert row["decision"] == "skipped"
+        assert row["skip_reason"] == "main_book_position"
+        lt.place_ioc_buy.assert_not_called()
+
+    def test_skips_when_main_book_has_live_trade_today(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        with patch.object(db, "has_live_trade_today", return_value=True):
+            run_favourite_pilot(
+                [_row("TICK-A", yes_ask=85, no_ask=15)], db,
+                poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+            )
+        row = _all_fav_pilot_rows(db)["TICK-A"]
+        assert row["decision"] == "skipped"
+        assert row["skip_reason"] == "main_book_position"
+        lt.place_ioc_buy.assert_not_called()
+
+    def test_no_overlap_allows_entry(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        run_favourite_pilot(
+            [_row("TICK-A", yes_ask=85, no_ask=15)], db,
+            poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+        )
+        row = _all_fav_pilot_rows(db)["TICK-A"]
+        assert row["decision"] == "entered"
+
+    def test_overlap_check_not_applied_in_paper_mode(self):
+        """Paper mode has no real money at stake -- the overlap check is
+        live-only; a hypothetical overlap must not block a paper entry."""
+        db = _db()
+        _set(db, FAV_PILOT_MODE="paper", FAV_PILOT_STAKE_USD=5.0)
+        with patch.object(db, "get_open_position_by_token", return_value=[{"token_id": "x"}]):
+            run_favourite_pilot(
+                [_row("TICK-A", yes_ask=85, no_ask=15)], db,
+                poll_ts="2026-12-05T12:00:00+00:00",
+            )
+        row = _all_fav_pilot_rows(db)["TICK-A"]
+        assert row["decision"] == "entered"
+
+    def test_lookup_failure_fails_closed_as_overlap(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        with patch.object(db, "get_open_position_by_token", side_effect=RuntimeError("db error")):
+            run_favourite_pilot(
+                [_row("TICK-A", yes_ask=85, no_ask=15)], db,
+                poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+            )
+        row = _all_fav_pilot_rows(db)["TICK-A"]
+        assert row["decision"] == "skipped"
+        assert row["skip_reason"] == "main_book_position"
+        lt.place_ioc_buy.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Per-poll reconciliation of status='unknown' rows (issue #1554, amended
+# 2026-12-06, pt 1)
+# ---------------------------------------------------------------------------
+
+class TestUnknownOrderReconciliation:
+    def _insert_unknown(self, db, ticker="TICK-UNK", order_id="0xorder-unk", token_id="tok-unk",
+                         station="KORD", market_date="2026-12-04", quoted_ask_cents=85, stake_usd=5.0):
+        db.insert_fav_pilot_order(
+            decided_at="2026-12-04T12:00:00+00:00", station=station, ticker=ticker,
+            token_id=token_id, market_date=market_date, side="YES",
+            quoted_ask_cents=quoted_ask_cents, mode="live", decision="entered",
+            stake_usd=stake_usd, requested_contracts=stake_usd / (quoted_ask_cents / 100.0),
+            order_id=order_id, status="unknown", filled_contracts=None, avg_fill_price_cents=None,
+        )
+        return db._conn.execute("SELECT id FROM fav_pilot_orders WHERE ticker=?", (ticker,)).fetchone()[0]
+
+    def test_resolved_to_filled_via_order_id_retry(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live")
+        self._insert_unknown(db, order_id="0xretry-full")
+        lt = _live_trader()
+        lt.get_order_fill_size.return_value = 5.0 / 0.85
+        lt.get_order_fill_cost_usd.return_value = 5.0
+
+        run_favourite_pilot([], db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt)
+
+        row = _all_fav_pilot_rows(db)["TICK-UNK"]
+        assert row["status"] == "filled"
+        assert row["filled_contracts"] == pytest.approx(5.0 / 0.85)
+        assert row["avg_fill_price_cents"] == pytest.approx(85.0)
+
+    def test_resolved_to_partial_via_order_id_retry(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live")
+        self._insert_unknown(db, order_id="0xretry-partial", stake_usd=5.0, quoted_ask_cents=85)
+        lt = _live_trader()
+        lt.get_order_fill_size.return_value = 2.0  # less than requested ~5.88
+        lt.get_order_fill_cost_usd.return_value = 1.7
+
+        run_favourite_pilot([], db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt)
+
+        row = _all_fav_pilot_rows(db)["TICK-UNK"]
+        assert row["status"] == "partial"
+        assert row["filled_contracts"] == pytest.approx(2.0)
+
+    def test_still_unresolved_via_order_id_retry_stays_unknown(self):
+        """A retry that still returns 0 (whether a genuine zero or a
+        still-failing lookup -- both wrappers degrade to 0.0) leaves the
+        row 'unknown', never silently downgraded to 'unfilled'."""
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live")
+        self._insert_unknown(db, order_id="0xretry-stuck")
+        lt = _live_trader()
+        lt.get_order_fill_size.return_value = 0.0
+        lt.get_order_fill_cost_usd.return_value = 0.0
+
+        run_favourite_pilot([], db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt)
+
+        row = _all_fav_pilot_rows(db)["TICK-UNK"]
+        assert row["status"] == "unknown"
+
+    def test_resolved_from_wallet_size_when_no_order_id(self):
+        """The submit-exception case: no order_id to retry -- resolved via
+        the shared cached wallet-position fetch instead."""
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_MAX_SLIPPAGE_CENTS=2)
+        self._insert_unknown(db, order_id=None, token_id="tok-no-orderid", quoted_ask_cents=85)
+        lt = _live_trader()
+
+        with patch(
+            "src.strategy.favourite_pilot._wallet_token_sizes",
+            return_value={"tok-no-orderid": 5.0 / 0.85},
+        ):
+            run_favourite_pilot([], db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt)
+
+        row = _all_fav_pilot_rows(db)["TICK-UNK"]
+        assert row["status"] == "filled"
+        assert row["filled_contracts"] == pytest.approx(5.0 / 0.85)
+        # avg_fill_price_cents approximated as the limit price (ask + slippage).
+        assert row["avg_fill_price_cents"] == pytest.approx(87.0)
+
+    def test_resolved_to_unfilled_when_wallet_shows_zero(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live")
+        self._insert_unknown(db, order_id=None, token_id="tok-zero-wallet")
+        lt = _live_trader()
+
+        with patch("src.strategy.favourite_pilot._wallet_token_sizes", return_value={}):
+            run_favourite_pilot([], db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt)
+
+        row = _all_fav_pilot_rows(db)["TICK-UNK"]
+        assert row["status"] == "unfilled"
+        assert row["filled_contracts"] == 0.0
+
+    def test_reconciliation_runs_before_new_decisions_same_poll(self):
+        """The unknown row's exposure is released (resolved to unfilled)
+        before this same poll's cap_exposure check runs for a new entry."""
+        db = _db()
+        _set(
+            db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0,
+            FAV_PILOT_MAX_OPEN_EXPOSURE_USD=5.0,  # exactly one stake's worth
+        )
+        self._insert_unknown(db, ticker="TICK-UNK", order_id=None, token_id="tok-old-unk", stake_usd=5.0)
+        lt = _live_trader()
+
+        with patch("src.strategy.favourite_pilot._wallet_token_sizes", return_value={}):
+            run_favourite_pilot(
+                [_row("TICK-NEW", station="KMIA", yes_ask=85, no_ask=15)], db,
+                poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+            )
+
+        rows = _all_fav_pilot_rows(db)
+        assert rows["TICK-UNK"]["status"] == "unfilled"  # resolved -- exposure released
+        assert rows["TICK-NEW"]["decision"] == "entered"  # cap_exposure no longer blocked
+
+    def test_stale_unknown_row_logged_at_error_once(self, caplog):
+        import logging
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live")
+        self._insert_unknown(db, order_id="0xstuck-stale")
+        lt = _live_trader()
+        lt.get_order_fill_size.return_value = 0.0
+        lt.get_order_fill_cost_usd.return_value = 0.0
+        stale_ts = "2026-12-06T13:00:00+00:00"  # > 24h after decided_at 2026-12-04T12:00
+
+        with caplog.at_level(logging.ERROR, logger="src.strategy.favourite_pilot"):
+            run_favourite_pilot([], db, poll_ts=stale_ts, live_trader=lt)
+            run_favourite_pilot([], db, poll_ts=stale_ts, live_trader=lt)
+
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR and "manual review" in r.getMessage()]
+        assert len(errors) == 1  # logged once, not every poll
+
+    def test_fresh_unknown_row_not_logged_as_stale(self, caplog):
+        import logging
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live")
+        self._insert_unknown(db, order_id="0xfresh")
+        lt = _live_trader()
+        lt.get_order_fill_size.return_value = 0.0
+        lt.get_order_fill_cost_usd.return_value = 0.0
+
+        with caplog.at_level(logging.ERROR, logger="src.strategy.favourite_pilot"):
+            run_favourite_pilot([], db, poll_ts="2026-12-04T13:00:00+00:00", live_trader=lt)
+
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors == []
+
+    def test_settle_pilot_orders_skips_unknown_rows(self):
+        db = _db()
+        self._insert_unknown(db, ticker="TICK-UNK-SETTLE", order_id="0xunk-settle")
+        with patch("src.strategy.favourite_pilot.load_outcomes", return_value={"TICK-UNK-SETTLE": True}):
+            summary = settle_pilot_orders(db)
+        assert summary == {"settled": 0, "pending": 0}
+        row = _all_fav_pilot_rows(db)["TICK-UNK-SETTLE"]
+        assert row["settled_at"] is None
+        assert row["status"] == "unknown"

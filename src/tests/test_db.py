@@ -1839,21 +1839,161 @@ def _insert_pilot_row(db, ticker, mode="live", decision="entered", **overrides):
     return db.insert_fav_pilot_order(**kwargs)
 
 
+class TestFavPilotOrdersStatusCheckMigration:
+    """fav_pilot_orders.status's CHECK is widened to include 'unknown'
+    (issue #1554, amended 2026-12-06) via a table-rebuild migration, same
+    pattern as trades.mode's 'shadow' addition -- SQLite cannot ALTER a
+    CHECK constraint in place."""
+
+    def test_old_schema_is_widened_and_data_preserved(self, tmp_path):
+        db_path = tmp_path / "old_fav_pilot.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """
+            CREATE TABLE fav_pilot_orders (
+                id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                decided_at           TEXT NOT NULL,
+                station              TEXT NOT NULL,
+                ticker               TEXT NOT NULL,
+                token_id             TEXT,
+                market_date          TEXT NOT NULL,
+                bracket_low          REAL,
+                bracket_high         REAL,
+                side                 TEXT NOT NULL CHECK(side IN ('YES','NO')),
+                quoted_ask_cents     INTEGER NOT NULL,
+                mode                 TEXT NOT NULL CHECK(mode IN ('paper','live')),
+                decision             TEXT NOT NULL CHECK(decision IN ('entered','skipped')),
+                skip_reason          TEXT,
+                stake_usd            REAL NOT NULL,
+                requested_contracts  REAL,
+                order_id             TEXT,
+                status               TEXT CHECK(status IS NULL OR status IN ('paper','filled','partial','unfilled','rejected','error')),
+                filled_contracts     REAL,
+                avg_fill_price_cents REAL,
+                fee_usd              REAL,
+                resolved_yes         INTEGER CHECK(resolved_yes IS NULL OR resolved_yes IN (0,1)),
+                won                  INTEGER CHECK(won IS NULL OR won IN (0,1)),
+                pnl_usd              REAL,
+                settled_at           TEXT,
+                UNIQUE(ticker)
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO fav_pilot_orders(decided_at,station,ticker,market_date,side,"
+            "quoted_ask_cents,mode,decision,stake_usd,status) VALUES"
+            "('2026-12-01T00:00:00+00:00','KORD','OLD-TICK','2026-12-01','YES',85,'live','entered',5.0,'filled')"
+        )
+        conn.commit()
+        conn.close()
+
+        db = Database(str(db_path))
+
+        # Pre-existing row survived the rebuild.
+        old_row = db._conn.execute(
+            "SELECT ticker, status FROM fav_pilot_orders WHERE ticker='OLD-TICK'"
+        ).fetchone()
+        assert tuple(old_row) == ("OLD-TICK", "filled")
+
+        # The widened CHECK now accepts 'unknown' (would raise
+        # sqlite3.IntegrityError against the old constraint).
+        row_id = _insert_pilot_row(db, "NEW-TICK", mode="live", status="unknown",
+                                    filled_contracts=None, avg_fill_price_cents=None)
+        assert row_id is not None
+        db.close()
+
+    def test_migration_is_idempotent(self, tmp_path):
+        db_path = tmp_path / "idempotent_fav_pilot.db"
+        db1 = Database(str(db_path))
+        _insert_pilot_row(db1, "TICK-A", mode="live", status="unknown",
+                           filled_contracts=None, avg_fill_price_cents=None)
+        db1.close()
+
+        # Re-opening (running _migrate again) must not error or drop data.
+        db2 = Database(str(db_path))
+        row = db2._conn.execute(
+            "SELECT ticker, status FROM fav_pilot_orders WHERE ticker='TICK-A'"
+        ).fetchone()
+        assert tuple(row) == ("TICK-A", "unknown")
+        db2.close()
+
+
 class TestFavPilotLiveTokenIds:
-    def test_returns_live_token_ids_only(self):
+    """Narrowed 2026-12-06 per the #1562 review: only tokens the pilot MAY
+    actually hold -- mode='live' AND decision='entered' AND
+    (filled_contracts>0 OR status='unknown')."""
+
+    def test_entered_filled_row_included(self):
         db = _db()
-        _insert_pilot_row(db, "T-LIVE", mode="live", token_id="tok-live")
-        _insert_pilot_row(db, "T-PAPER", mode="paper", token_id="tok-paper")
+        _insert_pilot_row(
+            db, "T-LIVE", mode="live", status="filled",
+            filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05, token_id="tok-live",
+        )
         assert db.fav_pilot_live_token_ids() == {"tok-live"}
 
-    def test_includes_skipped_live_rows_with_a_token_id(self):
+    def test_entered_partial_row_included(self):
+        db = _db()
+        _insert_pilot_row(
+            db, "T-PARTIAL", mode="live", status="partial",
+            filled_contracts=2.0, avg_fill_price_cents=85, fee_usd=0.02, token_id="tok-partial",
+        )
+        assert db.fav_pilot_live_token_ids() == {"tok-partial"}
+
+    def test_entered_unknown_status_included_even_with_zero_fill(self):
+        """status='unknown' is included regardless of filled_contracts --
+        the fill is unconfirmed, so excluding it risks flagging a genuine
+        pilot holding as an orphan before reconciliation resolves it."""
+        db = _db()
+        _insert_pilot_row(
+            db, "T-UNKNOWN", mode="live", status="unknown",
+            filled_contracts=None, avg_fill_price_cents=None, token_id="tok-unknown",
+        )
+        assert db.fav_pilot_live_token_ids() == {"tok-unknown"}
+
+    def test_entered_unfilled_row_excluded(self):
+        db = _db()
+        _insert_pilot_row(
+            db, "T-UNFILLED", mode="live", status="unfilled",
+            filled_contracts=0.0, avg_fill_price_cents=None, token_id="tok-unfilled",
+        )
+        assert db.fav_pilot_live_token_ids() == set()
+
+    def test_entered_rejected_row_excluded(self):
+        db = _db()
+        _insert_pilot_row(
+            db, "T-REJECTED", mode="live", status="rejected",
+            filled_contracts=None, avg_fill_price_cents=None, token_id="tok-rejected",
+        )
+        assert db.fav_pilot_live_token_ids() == set()
+
+    def test_entered_error_row_excluded(self):
+        db = _db()
+        _insert_pilot_row(
+            db, "T-ERROR", mode="live", status="error",
+            filled_contracts=None, avg_fill_price_cents=None, token_id="tok-error",
+        )
+        assert db.fav_pilot_live_token_ids() == set()
+
+    def test_skipped_live_row_excluded_even_with_a_token_id(self):
+        """A skipped decision never placed an order -- never holds a
+        wallet token, so it must not hide one of the bot's own real
+        positions from reconciliation (issue #1554's point 3: token_id is
+        not unique to the pilot)."""
         db = _db()
         _insert_pilot_row(
             db, "T-SKIP", mode="live", decision="skipped",
             skip_reason="insufficient_balance", token_id="tok-skip",
             status=None, filled_contracts=None, avg_fill_price_cents=None,
         )
-        assert db.fav_pilot_live_token_ids() == {"tok-skip"}
+        assert db.fav_pilot_live_token_ids() == set()
+
+    def test_paper_filled_row_excluded(self):
+        db = _db()
+        _insert_pilot_row(
+            db, "T-PAPER", mode="paper", status="paper",
+            filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05, token_id="tok-paper",
+        )
+        assert db.fav_pilot_live_token_ids() == set()
 
     def test_empty_when_no_live_rows(self):
         db = _db()
@@ -1862,7 +2002,10 @@ class TestFavPilotLiveTokenIds:
 
     def test_null_token_id_excluded(self):
         db = _db()
-        _insert_pilot_row(db, "T-NOTOK", mode="live", token_id=None)
+        _insert_pilot_row(
+            db, "T-NOTOK", mode="live", status="filled",
+            filled_contracts=5.0, avg_fill_price_cents=85, token_id=None,
+        )
         assert db.fav_pilot_live_token_ids() == set()
 
 
@@ -1924,6 +2067,25 @@ class TestFavPilotOpenExposureUsdUsesFilledStake:
                            filled_contracts=0.0, avg_fill_price_cents=None,
                            stake_usd=5.0, fee_usd=0.0)
         assert db.fav_pilot_open_exposure_usd() == pytest.approx(0.0)
+
+    def test_unknown_status_counts_full_nominal_stake(self):
+        """Amended 2026-12-06: an unconfirmed fill counts the FULL stake,
+        never zero -- the conservative worst-case assumption."""
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="live", status="unknown",
+                           filled_contracts=None, avg_fill_price_cents=None,
+                           stake_usd=5.0, fee_usd=None)
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(5.0)
+
+    def test_unknown_status_mixed_with_filled_row(self):
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="live", status="filled",
+                           filled_contracts=5.882352941176471, avg_fill_price_cents=85,
+                           stake_usd=5.0, fee_usd=0.05)
+        _insert_pilot_row(db, "T-2", mode="live", status="unknown",
+                           filled_contracts=None, avg_fill_price_cents=None,
+                           stake_usd=7.0, fee_usd=None)
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(12.0)
 
     def test_paper_fill_unchanged(self):
         db = _db()

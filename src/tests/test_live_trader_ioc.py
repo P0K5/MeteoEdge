@@ -1,9 +1,12 @@
-"""Tests for LiveTrader.place_ioc_buy (issue #1554).
+"""Tests for LiveTrader.place_ioc_buy (issue #1554, amended 2026-12-06).
 
 Covers the acceptance criteria verbatim:
 - full, partial, unfilled, and rejected responses are each recorded
   correctly;
-- an exception never raises -- it is recorded as status='error';
+- a PRE-FLIGHT exception (order never sent) is recorded as status='error';
+- a SUBMIT exception (exchange may have received the order) and a fill-
+  status LOOKUP FAILURE (as distinct from a confirmed zero) are both
+  recorded as status='unknown', never 'error' or 'unfilled';
 - the order is placed with OrderType.FAK (fill-and-kill), never FOK, and
   never rests on the book (no post_only).
 """
@@ -25,11 +28,21 @@ def _trader(create_and_post_order_return=None, create_and_post_order_side_effect
     return LiveTrader(client)
 
 
+def _set_order_lookup(trader, size_matched=None, side_effect=None):
+    """Configure trader.client.get_order(order_id) -- place_ioc_buy queries
+    the raw client directly (not get_order_fill_size) so it can tell a
+    genuine zero fill apart from a lookup failure."""
+    if side_effect is not None:
+        trader.client.get_order.side_effect = side_effect
+    else:
+        trader.client.get_order.return_value = {"size_matched": size_matched}
+
+
 class TestOrderType:
     def test_uses_fak_not_fok(self):
         trader = _trader()
-        trader.get_order_fill_size = MagicMock(return_value=5.0)
-        trader.get_order_fill_cost_usd = MagicMock(return_value=4.25)
+        _set_order_lookup(trader, size_matched=5.882352941176471)
+        trader.get_order_fill_cost_usd = MagicMock(return_value=5.0)
         trader.place_ioc_buy("tok-1", 85, 5.0)
         _, kwargs = trader.client.create_and_post_order.call_args
         assert kwargs.get("order_type") == OrderType.FAK
@@ -37,8 +50,8 @@ class TestOrderType:
 
     def test_builds_a_buy_limit_order(self):
         trader = _trader()
-        trader.get_order_fill_size = MagicMock(return_value=5.0)
-        trader.get_order_fill_cost_usd = MagicMock(return_value=4.25)
+        _set_order_lookup(trader, size_matched=5.882352941176471)
+        trader.get_order_fill_cost_usd = MagicMock(return_value=5.0)
         trader.place_ioc_buy("tok-1", 85, 5.0)
         args, _ = trader.client.create_and_post_order.call_args
         order_args = args[0]
@@ -50,7 +63,7 @@ class TestOrderType:
 class TestFullFill:
     def test_filled_status_and_fields(self):
         trader = _trader()
-        trader.get_order_fill_size = MagicMock(return_value=5.882352941176471)
+        _set_order_lookup(trader, size_matched=5.882352941176471)
         trader.get_order_fill_cost_usd = MagicMock(return_value=5.0)
         result = trader.place_ioc_buy("tok-1", 85, 5.0)
         assert result["order_id"] == "0xabc"
@@ -64,7 +77,7 @@ class TestPartialFill:
     def test_partial_status_when_less_than_requested(self):
         trader = _trader()
         # Requested size ~5.88 contracts @ 85c for $5; only 2.0 filled.
-        trader.get_order_fill_size = MagicMock(return_value=2.0)
+        _set_order_lookup(trader, size_matched=2.0)
         trader.get_order_fill_cost_usd = MagicMock(return_value=1.7)
         result = trader.place_ioc_buy("tok-1", 85, 5.0)
         assert result["status"] == "partial"
@@ -73,16 +86,23 @@ class TestPartialFill:
 
 
 class TestUnfilled:
-    def test_zero_fill_is_unfilled_not_error(self):
+    def test_zero_fill_is_unfilled_not_unknown(self):
+        """A lookup that SUCCEEDS and confirms zero matched is a genuine
+        'unfilled' -- distinct from a lookup FAILURE, which is 'unknown'."""
         trader = _trader()
-        trader.get_order_fill_size = MagicMock(return_value=0.0)
-        trader.get_order_fill_cost_usd = MagicMock(return_value=0.0)
+        _set_order_lookup(trader, size_matched=0.0)
         result = trader.place_ioc_buy("tok-1", 85, 5.0)
         assert result["order_id"] == "0xabc"
         assert result["status"] == "unfilled"
         assert result["filled_contracts"] == 0.0
         assert result["avg_fill_price_cents"] is None
         assert result["error"] is None
+
+    def test_missing_size_matched_field_is_unfilled(self):
+        trader = _trader()
+        trader.client.get_order.return_value = {}
+        result = trader.place_ioc_buy("tok-1", 85, 5.0)
+        assert result["status"] == "unfilled"
 
 
 class TestRejected:
@@ -103,14 +123,10 @@ class TestRejected:
         trader.client.create_and_post_order.assert_not_called()
 
 
-class TestError:
-    def test_exception_during_placement_is_recorded_as_error_not_raised(self):
-        trader = _trader(create_and_post_order_side_effect=RuntimeError("network blip"))
-        result = trader.place_ioc_buy("tok-1", 85, 5.0)
-        assert result["order_id"] is None
-        assert result["status"] == "error"
-        assert result["filled_contracts"] == 0.0
-        assert "network blip" in result["error"]
+class TestPreFlightErrorNeverUnknown:
+    """A failure BEFORE the order is ever sent (tick_size/neg_risk lookup)
+    is unambiguous: 'error', never 'unknown' -- the exchange definitely
+    never saw this order."""
 
     def test_order_options_failure_is_recorded_as_error_not_raised(self):
         trader = _trader()
@@ -118,17 +134,37 @@ class TestError:
         result = trader.place_ioc_buy("tok-1", 85, 5.0)
         assert result["status"] == "error"
         assert result["order_id"] is None
+        trader.client.create_and_post_order.assert_not_called()
 
-    def test_fill_lookup_failure_degrades_to_unfilled_not_raised(self):
-        """get_order_fill_size/get_order_fill_cost_usd already never raise
-        (they catch internally and return 0.0) -- this pins that a
-        (hypothetical) raise from either is still never propagated."""
-        trader = _trader()
-        trader.get_order_fill_size = MagicMock(side_effect=RuntimeError("lookup failed"))
-        trader.get_order_fill_cost_usd = MagicMock(return_value=0.0)
+
+class TestUnknownOnSubmitException:
+    """The SUBMIT call itself (create_and_post_order) raising means the
+    exchange may have received the order anyway (e.g. a timeout after
+    send) -- recorded as 'unknown', never 'error' (which would wrongly
+    imply zero risk) and never silently dropped."""
+
+    def test_submit_exception_is_unknown_not_error(self):
+        trader = _trader(create_and_post_order_side_effect=RuntimeError("network blip"))
         result = trader.place_ioc_buy("tok-1", 85, 5.0)
-        assert result["status"] == "unfilled"
+        assert result["order_id"] is None
+        assert result["status"] == "unknown"
         assert result["filled_contracts"] == 0.0
+        assert "network blip" in result["error"]
+
+
+class TestUnknownOnFillLookupFailure:
+    """An order_id exists (the order was accepted) but the fill-status
+    lookup itself raised -- 'unknown', distinct from a lookup that
+    succeeds and reports a genuine zero ('unfilled', see TestUnfilled)."""
+
+    def test_lookup_exception_is_unknown_not_unfilled(self):
+        trader = _trader()
+        _set_order_lookup(trader, side_effect=RuntimeError("lookup failed"))
+        result = trader.place_ioc_buy("tok-1", 85, 5.0)
+        assert result["order_id"] == "0xabc"
+        assert result["status"] == "unknown"
+        assert result["filled_contracts"] == 0.0
+        assert "lookup failed" in result["error"]
 
 
 class TestNeverWritesDbOrOpenPositions:
@@ -139,9 +175,9 @@ class TestNeverWritesDbOrOpenPositions:
         client.get_tick_size.return_value = "0.01"
         client.get_neg_risk.return_value = False
         client.create_and_post_order.return_value = {"orderID": "0xabc"}
+        client.get_order.return_value = {"size_matched": 5.0}
         db = MagicMock()
         trader = LiveTrader(client, db=db)
-        trader.get_order_fill_size = MagicMock(return_value=5.0)
         trader.get_order_fill_cost_usd = MagicMock(return_value=4.25)
         trader.place_ioc_buy("tok-1", 85, 5.0)
         db.insert_trade.assert_not_called()

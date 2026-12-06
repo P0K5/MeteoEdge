@@ -79,6 +79,7 @@ NULL`` are ever touched.
 from __future__ import annotations
 
 import logging
+import os
 import statistics
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -119,6 +120,11 @@ CAP_EXPOSURE = "cap_exposure"
 SKIP_INSUFFICIENT_BALANCE = "insufficient_balance"
 SKIP_BELOW_MIN_ORDER_SIZE = "below_min_order_size"
 SKIP_NO_TOKEN_ID = "no_token_id"
+#: Amended 2026-12-06 per the #1562 review, point 3: the main live book
+#: already holds (or already traded today) this exact ticker/token --
+#: checked before the balance/min-order-size network calls, alongside the
+#: three caps, since it's a cheap DB-only check.
+SKIP_MAIN_BOOK_POSITION = "main_book_position"
 
 #: guardrail_events event_type for the daily-loss kill switch (issue #1554).
 KILL_SWITCH_EVENT_TYPE = "fav_pilot_kill_switch"
@@ -130,6 +136,13 @@ KILL_SWITCH_EVENT_TYPE = "fav_pilot_kill_switch"
 #: implemented but still requires the bot's own --live LiveTrader to do
 #: anything.
 _warned_live_no_trader = False
+
+#: Amended 2026-12-06 per the #1562 review, point 1: a status='unknown'
+#: row still unresolved after this many hours is logged at ERROR, once
+#: per process per row (flood-protected via _unknown_stale_warned_ids),
+#: rather than every poll.
+UNKNOWN_STALE_HOURS = 24
+_unknown_stale_warned_ids: set = set()
 
 
 def select_qualifying_side(
@@ -299,13 +312,188 @@ def _place_live_order(
     }
 
 
+def _main_book_overlap(
+    db, station: str, ticker: str, side: str, market_date: str, token_id: "str | None",
+) -> bool:
+    """True if the bot's OWN main live book already holds an open position
+    or has a live trade today for this ticker/token (issue #1554's
+    2026-12-06 amendment, point 3).
+
+    Required because ``fav_pilot_live_token_ids()``'s reconciliation
+    exclusion (point 2) hides a token from wallet reconciliation once the
+    pilot holds it -- but a ``token_id`` is NOT unique to the pilot; it can
+    just as easily be the main book's own real position. Without this
+    check, the pilot could enter a market the bot already holds, and the
+    exclusion would then hide THAT overlap from reconciliation too. Fails
+    closed: any lookup error is treated as an overlap (skip), never as
+    "no overlap" (real-money safety over availability).
+    """
+    try:
+        if token_id and db.get_open_position_by_token(token_id):
+            return True
+    except Exception:
+        log.exception("[favourite_pilot] main-book open-position check failed -- treating as overlap")
+        return True
+    try:
+        if db.has_live_trade_today(station, ticker, side, market_date):
+            return True
+    except Exception:
+        log.exception("[favourite_pilot] main-book live-trade-today check failed -- treating as overlap")
+        return True
+    return False
+
+
+def _wallet_token_sizes() -> "dict[str, float]":
+    """Map ``token_id -> current wallet size`` via the shared cached
+    ``/v2/positions`` fetch (``order_manager._fetch_wallet_positions_raw``)
+    -- issue #1554's reconciliation path for a ``status='unknown'`` row
+    with no ``order_id`` to retry a fill-status lookup against directly.
+    Never raises; returns ``{}`` on any failure or when the wallet env var
+    is unset.
+    """
+    wallet = os.environ.get("POLYMARKET_DEPOSIT_WALLET", "")
+    if not wallet:
+        return {}
+    try:
+        from src.execution.order_manager import _fetch_wallet_positions_raw  # noqa: PLC0415
+        data = _fetch_wallet_positions_raw(wallet)
+    except Exception:
+        log.exception("[favourite_pilot] wallet position fetch failed for unknown-order reconciliation")
+        return {}
+    sizes: "dict[str, float]" = {}
+    for row in data or []:
+        token = str(row.get("token_id") or "")
+        if not token:
+            continue
+        try:
+            sizes[token] = float(row.get("current_size") or 0.0)
+        except (TypeError, ValueError):
+            sizes[token] = 0.0
+    return sizes
+
+
+def _reconcile_unknown_live_orders(db, live_trader, now_iso: str, max_slippage_cents: int) -> None:
+    """Resolve every ``mode='live' decision='entered' status='unknown'``
+    row (issue #1554, amended 2026-12-06). Runs once per poll in live
+    mode, BEFORE any new decision is made that poll.
+
+    - **With an order_id:** retry ``LiveTrader.get_order_fill_size()`` /
+      ``get_order_fill_cost_usd()``. A confirmed non-zero fill resolves
+      the row to ``filled``/``partial``. A still-zero (or still-failing --
+      both wrappers already degrade to 0.0 on their own error) retry
+      leaves the row ``unknown`` -- it is never downgraded to
+      ``unfilled`` from an ambiguous retry; only a confirmed non-zero fill
+      moves it forward.
+    - **Without an order_id** (the submit-exception case -- there is no
+      order to retry against): read the wallet's current position size
+      for the row's ``token_id`` via the shared cached
+      ``order_manager._fetch_wallet_positions_raw``. A size > 0 means
+      ``partial``/``filled``, with ``avg_fill_price_cents`` approximated
+      as the limit price the order would have been placed at
+      (``quoted_ask_cents + FAV_PILOT_MAX_SLIPPAGE_CENTS``, since the
+      actual limit used at placement time isn't itself persisted); size
+      == 0 means ``unfilled``.
+    - Rows still unresolved after ``UNKNOWN_STALE_HOURS`` are logged at
+      ERROR once per process per row (never spammed every poll) for
+      manual review.
+
+    Never raises -- isolated like the rest of this module.
+    """
+    try:
+        rows = db.fav_pilot_unknown_live_orders()
+    except Exception:
+        log.exception("[favourite_pilot] unknown-order reconciliation: fetch failed")
+        return
+    if not rows:
+        return
+
+    wallet_sizes: "dict[str, float] | None" = None  # lazy, shared across rows this call
+
+    for row in rows:
+        row_id = row["id"]
+        order_id = row.get("order_id")
+        requested = row.get("requested_contracts") or 0.0
+        resolved = False
+
+        if order_id:
+            try:
+                filled = live_trader.get_order_fill_size(order_id)
+                cost = live_trader.get_order_fill_cost_usd(order_id)
+            except Exception:
+                log.warning(
+                    "[favourite_pilot] unknown-order retry failed for order %s...", str(order_id)[:12],
+                )
+                filled, cost = 0.0, 0.0
+            if filled and filled > 0:
+                avg_cents = round((cost / filled) * 100, 4) if cost else None
+                status = "filled" if filled >= requested - 1e-6 else "partial"
+                fee = (
+                    filled * fee_fraction(avg_cents / 100.0, DEFAULT_FEE_RATE)
+                    if avg_cents is not None else 0.0
+                )
+                db.fav_pilot_update_fill(
+                    row_id, status=status, filled_contracts=filled,
+                    avg_fill_price_cents=avg_cents, fee_usd=fee,
+                )
+                log.info(
+                    "[favourite_pilot] unknown order id=%s resolved via retry: %s (%.4f contracts)",
+                    row_id, status, filled,
+                )
+                resolved = True
+        else:
+            token_id = row.get("token_id")
+            if wallet_sizes is None:
+                wallet_sizes = _wallet_token_sizes()
+            size = wallet_sizes.get(token_id, 0.0) if token_id else 0.0
+            if size > 0:
+                limit_cents = min(99, int(row.get("quoted_ask_cents") or 0) + int(max_slippage_cents))
+                status = "filled" if size >= requested - 1e-6 else "partial"
+                fee = size * fee_fraction(limit_cents / 100.0, DEFAULT_FEE_RATE)
+                db.fav_pilot_update_fill(
+                    row_id, status=status, filled_contracts=size,
+                    avg_fill_price_cents=float(limit_cents), fee_usd=fee,
+                )
+                log.info(
+                    "[favourite_pilot] unknown order id=%s resolved from wallet size: %s (%.4f, wallet-derived)",
+                    row_id, status, size,
+                )
+            else:
+                db.fav_pilot_update_fill(
+                    row_id, status="unfilled", filled_contracts=0.0,
+                    avg_fill_price_cents=None, fee_usd=0.0,
+                )
+                log.info("[favourite_pilot] unknown order id=%s resolved from wallet size: unfilled", row_id)
+            resolved = True
+
+        if not resolved:
+            decided_at = row.get("decided_at") or ""
+            try:
+                age_hours = (
+                    datetime.fromisoformat(str(now_iso)) - datetime.fromisoformat(str(decided_at))
+                ).total_seconds() / 3600.0
+            except Exception:
+                age_hours = 0.0
+            if age_hours >= UNKNOWN_STALE_HOURS and row_id not in _unknown_stale_warned_ids:
+                _unknown_stale_warned_ids.add(row_id)
+                log.error(
+                    "[favourite_pilot] pilot order id=%s ticker=%s has been status='unknown' for "
+                    "%.1fh -- manual review needed",
+                    row_id, row.get("ticker"), age_hours,
+                )
+
+
 def _run_favourite_pilot(
     snapshots: "list[dict]", db, poll_ts: "str | None", live_trader=None,
 ) -> None:
     global _warned_live_no_trader
 
-    if db is None or not snapshots:
+    if db is None:
         return
+    # NOTE: deliberately NOT bailing out early when `snapshots` is empty --
+    # the live-mode unknown-order reconciliation below (issue #1554,
+    # amended 2026-12-06) must still run every poll regardless of whether
+    # this poll produced any bracket rows to decide. An empty `snapshots`
+    # still makes the per-row loop further down a no-op, same as before.
 
     live = get_live_config(db)
     mode = live.get("FAV_PILOT_MODE", CONFIG_DEFAULTS["FAV_PILOT_MODE"])
@@ -338,6 +526,15 @@ def _run_favourite_pilot(
     max_slippage_cents = int(
         live.get("FAV_PILOT_MAX_SLIPPAGE_CENTS", CONFIG_DEFAULTS["FAV_PILOT_MAX_SLIPPAGE_CENTS"])
     )
+
+    if live_execution:
+        # Amended 2026-12-06 (#1562 review, point 1): resolve any
+        # status='unknown' row BEFORE any new decision is made this poll.
+        _reconcile_unknown_live_orders(
+            db, live_trader,
+            poll_ts or datetime.now(timezone.utc).isoformat(),
+            max_slippage_cents,
+        )
 
     decided_tickers = db.fav_pilot_decided_tickers()
     kill_switch_tripped = False
@@ -382,6 +579,13 @@ def _run_favourite_pilot(
             skip_reason = CAP_DAILY
         elif db.fav_pilot_open_exposure_usd() + stake_usd > max_open_exposure:
             skip_reason = CAP_EXPOSURE
+        elif live_execution and _main_book_overlap(db, station, ticker, side, market_date, token_id):
+            # Amended 2026-12-06 (#1562 review, point 3): never enter a
+            # market the main live book already holds or has already
+            # traded today -- a token_id is not unique to the pilot, so
+            # fav_pilot_live_token_ids()'s reconciliation exclusion could
+            # otherwise hide one of the bot's own real positions.
+            skip_reason = SKIP_MAIN_BOOK_POSITION
 
         p = ask_cents / 100.0
         requested_contracts = stake_usd / p if p > 0 else None
@@ -446,11 +650,17 @@ def settle_pilot_orders(
     calling this again before/after a market resolves never double-counts
     or rewrites an already-settled row. Returns ``{"settled": n, "pending":
     n}`` for the caller to log.
+
+    Amended 2026-12-06 (per the #1562 review): ``status='unknown'`` rows
+    are skipped entirely here -- their fill is unconfirmed, so settling
+    them now would guess a PnL from a fill that might not even exist.
+    They become eligible again once the per-poll reconciliation step
+    (``_reconcile_unknown_live_orders``) resolves them to a real status.
     """
     if db is None:
         return {"settled": 0, "pending": 0}
 
-    rows = db.fav_pilot_unsettled_entered()
+    rows = [r for r in db.fav_pilot_unsettled_entered() if r.get("status") != "unknown"]
     if not rows:
         return {"settled": 0, "pending": 0}
 

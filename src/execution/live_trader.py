@@ -159,26 +159,59 @@ class LiveTrader:
         Returns:
             dict with keys ``order_id`` (str or None), ``status``
             (``"filled"``/``"partial"``/``"unfilled"``/``"rejected"``/
-            ``"error"``), ``filled_contracts`` (float), ``avg_fill_price_cents``
-            (float or None), and ``error`` (str or None, set only on
-            ``"error"``/``"rejected"``).
+            ``"error"``/``"unknown"``), ``filled_contracts`` (float),
+            ``avg_fill_price_cents`` (float or None), and ``error`` (str or
+            None, set only on ``"error"``/``"rejected"``/``"unknown"``).
+
+        **``unknown`` (amended 2026-12-06, issue #1554's real-money-safety
+        review).** Used whenever the fill outcome genuinely cannot be
+        confirmed, as opposed to a confirmed zero: (a) the submit call
+        itself (``create_and_post_order``) raised -- the exchange may still
+        have received the order (e.g. a timeout after send), so this is
+        NOT the same as the pre-flight ``"error"`` case below, which can
+        only happen before the order is ever sent; (b) an ``order_id`` was
+        returned but the fill-status lookup (``client.get_order``) itself
+        raised, as distinct from a lookup that *succeeds* and reports zero
+        matched (a genuine ``"unfilled"``). ``src.strategy.favourite_pilot``
+        counts ``unknown`` rows at full stake toward exposure (never
+        assumed zero-risk) and reconciles them on a later poll.
         """
+        price = round(limit_price_cents / 100, 4)
+        size = round(size_usdc / price, 2) if price > 0 else 0.0
+        if size <= 0:
+            return {
+                "order_id": None, "status": "rejected",
+                "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                "error": f"non-positive order size ({size}) for price {price}",
+            }
+
         try:
-            price = round(limit_price_cents / 100, 4)
-            size = round(size_usdc / price, 2) if price > 0 else 0.0
-            if size <= 0:
-                return {
-                    "order_id": None, "status": "rejected",
-                    "filled_contracts": 0.0, "avg_fill_price_cents": None,
-                    "error": f"non-positive order size ({size}) for price {price}",
-                }
             args = OrderArgs(token_id=token_id, price=price, size=size, side="BUY")
             options = self._order_options(token_id)
-            resp = self.client.create_and_post_order(args, options, order_type=OrderType.FAK)
         except Exception as e:
-            log.exception("[pilot-live] place_ioc_buy failed for token %s...", token_id[:14])
+            # Pre-flight only -- the order was never sent to the exchange,
+            # so this is unambiguous: 'error', never 'unknown'.
+            log.exception("[pilot-live] pre-flight failed for token %s... -- order never sent", token_id[:14])
             return {
                 "order_id": None, "status": "error",
+                "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                "error": str(e),
+            }
+
+        try:
+            resp = self.client.create_and_post_order(args, options, order_type=OrderType.FAK)
+        except Exception as e:
+            # The submit call itself raised -- the exchange may have
+            # received the order anyway (e.g. a timeout after send), so
+            # this must NOT be recorded as 'error' (which would imply
+            # zero risk) nor silently dropped. 'unknown' -- reconciled on
+            # a later poll via a wallet-position lookup (no order_id to
+            # retry a fill-status check against).
+            log.exception(
+                "[pilot-live] submit failed for token %s... -- exchange may have received it", token_id[:14]
+            )
+            return {
+                "order_id": None, "status": "unknown",
                 "filled_contracts": 0.0, "avg_fill_price_cents": None,
                 "error": str(e),
             }
@@ -193,14 +226,27 @@ class LiveTrader:
             }
 
         try:
-            filled_contracts = self.get_order_fill_size(order_id)
-            fill_cost_usd = self.get_order_fill_cost_usd(order_id)
+            order = self.client.get_order(order_id)
         except Exception as e:
-            # get_order_fill_size/get_order_fill_cost_usd already catch their
-            # own exceptions and return 0.0 -- this is belt-and-suspenders
-            # only, matching the "never raise" contract.
-            log.warning("[pilot-live] fill lookup failed for order %s...: %s", order_id[:12], e)
-            filled_contracts, fill_cost_usd = 0.0, 0.0
+            # The lookup itself failed -- NOT the same as a lookup that
+            # succeeds and reports zero matched. We have a real order_id,
+            # so a later poll's reconciliation can retry this directly.
+            log.warning("[pilot-live] fill-status lookup failed for order %s...: %s", order_id[:12], e)
+            return {
+                "order_id": order_id, "status": "unknown",
+                "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                "error": str(e),
+            }
+
+        filled_contracts = 0.0
+        for field in ("size_matched", "matched_amount", "filled_size", "size_filled"):
+            val = (order or {}).get(field)
+            if val is not None:
+                try:
+                    filled_contracts = float(val)
+                except (TypeError, ValueError):
+                    filled_contracts = 0.0
+                break
 
         if filled_contracts <= 0:
             return {
@@ -209,7 +255,8 @@ class LiveTrader:
                 "error": None,
             }
 
-        avg_fill_price_cents = round((fill_cost_usd / filled_contracts) * 100, 4)
+        fill_cost_usd = self.get_order_fill_cost_usd(order_id)  # never raises -- 0.0 on its own failure
+        avg_fill_price_cents = round((fill_cost_usd / filled_contracts) * 100, 4) if fill_cost_usd else None
         status = "filled" if filled_contracts >= size - 1e-6 else "partial"
         return {
             "order_id": order_id, "status": status,

@@ -463,8 +463,13 @@ CREATE INDEX IF NOT EXISTS idx_scan_decisions_station_date ON scan_decisions(sta
 -- separate table -- src.strategy.favourite_pilot never writes to trades,
 -- open_positions, or scan_decisions. status is nullable: a 'skipped'
 -- decision never attempts an order, so it has no fill status at all;
--- 'entered' rows get status='paper' in this issue (#1554 will write real
--- order_id/fill status for live-mode entries without changing this schema).
+-- 'entered' rows get status='paper' in paper mode. Live-mode (#1554)
+-- entered rows get 'filled'/'partial'/'unfilled'/'rejected'/'error', plus
+-- 'unknown' (amended 2026-12-06 per the #1562 review): a confirmed-sent
+-- order whose fill status could not yet be verified (fill lookup failed,
+-- or the submit call itself raised with no order_id, so the exchange may
+-- have received it) -- resolved by a per-poll reconciliation step, never
+-- assumed to be zero exposure in the meantime.
 CREATE TABLE IF NOT EXISTS fav_pilot_orders (
     id                   INTEGER PRIMARY KEY AUTOINCREMENT,
     decided_at           TEXT NOT NULL,
@@ -482,7 +487,7 @@ CREATE TABLE IF NOT EXISTS fav_pilot_orders (
     stake_usd            REAL NOT NULL,
     requested_contracts  REAL,
     order_id             TEXT,
-    status               TEXT CHECK(status IS NULL OR status IN ('paper','filled','partial','unfilled','rejected','error')),
+    status               TEXT CHECK(status IS NULL OR status IN ('paper','filled','partial','unfilled','rejected','error','unknown')),
     filled_contracts     REAL,
     avg_fill_price_cents REAL,
     fee_usd              REAL,
@@ -1549,6 +1554,86 @@ class Database:
             )
             self._conn.commit()
 
+            # Migration: extend fav_pilot_orders.status CHECK to include
+            # 'unknown' (issue #1554, amended 2026-12-06 per the #1562
+            # review's real-money-safety requirement). SQLite cannot ALTER
+            # a CHECK constraint in place -- requires a table rebuild, same
+            # pattern as trades.mode's 'shadow' addition above. Detect the
+            # old constraint via sqlite_master's stored CREATE TABLE text.
+            row = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='fav_pilot_orders'"
+            ).fetchone()
+            if row and row[0] and "'unknown'" not in row[0]:
+                old_cols = {
+                    r[1] for r in self._conn.execute(
+                        "PRAGMA table_info(fav_pilot_orders)"
+                    ).fetchall()
+                }
+                with self._conn:
+                    self._conn.execute("DROP TABLE IF EXISTS fav_pilot_orders_new")
+                    self._conn.execute(
+                        """
+                    CREATE TABLE fav_pilot_orders_new (
+                        id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+                        decided_at           TEXT NOT NULL,
+                        station              TEXT NOT NULL,
+                        ticker               TEXT NOT NULL,
+                        token_id             TEXT,
+                        market_date          TEXT NOT NULL,
+                        bracket_low          REAL,
+                        bracket_high         REAL,
+                        side                 TEXT NOT NULL CHECK(side IN ('YES','NO')),
+                        quoted_ask_cents     INTEGER NOT NULL,
+                        mode                 TEXT NOT NULL CHECK(mode IN ('paper','live')),
+                        decision             TEXT NOT NULL CHECK(decision IN ('entered','skipped')),
+                        skip_reason          TEXT,
+                        stake_usd            REAL NOT NULL,
+                        requested_contracts  REAL,
+                        order_id             TEXT,
+                        status               TEXT CHECK(status IS NULL OR status IN ('paper','filled','partial','unfilled','rejected','error','unknown')),
+                        filled_contracts     REAL,
+                        avg_fill_price_cents REAL,
+                        fee_usd              REAL,
+                        resolved_yes         INTEGER CHECK(resolved_yes IS NULL OR resolved_yes IN (0,1)),
+                        won                  INTEGER CHECK(won IS NULL OR won IN (0,1)),
+                        pnl_usd              REAL,
+                        settled_at           TEXT,
+                        UNIQUE(ticker)
+                    )
+                    """
+                    )
+                    new_cols = {
+                        r[1] for r in self._conn.execute(
+                            "PRAGMA table_info(fav_pilot_orders_new)"
+                        ).fetchall()
+                    }
+                    common_cols = [c for c in (
+                        "id", "decided_at", "station", "ticker", "token_id",
+                        "market_date", "bracket_low", "bracket_high", "side",
+                        "quoted_ask_cents", "mode", "decision", "skip_reason",
+                        "stake_usd", "requested_contracts", "order_id", "status",
+                        "filled_contracts", "avg_fill_price_cents", "fee_usd",
+                        "resolved_yes", "won", "pnl_usd", "settled_at",
+                    ) if c in old_cols and c in new_cols]
+                    cols_csv = ",".join(common_cols)
+                    self._conn.execute(
+                        f"INSERT INTO fav_pilot_orders_new ({cols_csv}) "
+                        f"SELECT {cols_csv} FROM fav_pilot_orders"
+                    )
+                    self._conn.execute("DROP TABLE fav_pilot_orders")
+                    self._conn.execute(
+                        "ALTER TABLE fav_pilot_orders_new RENAME TO fav_pilot_orders"
+                    )
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_open "
+                        "ON fav_pilot_orders(decision, settled_at)"
+                    )
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_fav_pilot_orders_station_date "
+                        "ON fav_pilot_orders(station, market_date)"
+                    )
+                self._conn.commit()
+
     def _purge_stale_deb_weight_log(self) -> None:
         """One-time idempotent cleanup for issue #552.
 
@@ -2210,18 +2295,42 @@ class Database:
         ask), so this is a no-behaviour-change refinement for #1553's
         paper-mode rows -- it only changes anything once a live row with a
         partial/zero fill exists.
+
+        Amended 2026-12-06 (per the #1562 review): a ``status='unknown'``
+        row's fill is unconfirmed, so it counts its FULL nominal
+        ``stake_usd`` (the conservative, worst-case assumption -- never
+        treated as zero exposure just because the fill couldn't be
+        confirmed) until the per-poll reconciliation step resolves it.
         """
         with self._lock:
             cur = self._conn.execute(
-                "SELECT COALESCE(SUM(COALESCE(filled_contracts, 0) * "
-                "COALESCE(avg_fill_price_cents, 0) / 100.0), 0) "
+                "SELECT COALESCE(SUM("
+                "CASE WHEN status='unknown' THEN stake_usd "
+                "ELSE COALESCE(filled_contracts, 0) * COALESCE(avg_fill_price_cents, 0) / 100.0 "
+                "END), 0) "
                 "FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL"
             )
             return float(cur.fetchone()[0])
 
     def fav_pilot_live_token_ids(self) -> set:
-        """Return every distinct ``token_id`` ever used by a ``mode='live'``
-        pilot decision (issue #1554).
+        """Return every distinct ``token_id`` the pilot MAY actually hold
+        in the wallet right now (issue #1554, narrowed 2026-12-06 per the
+        #1562 review).
+
+        ``mode='live' AND decision='entered' AND (COALESCE(filled_contracts,0)
+        > 0 OR status='unknown')`` -- deliberately narrower than "every
+        live row with a token_id": a ``skipped`` decision never placed an
+        order, and an ``entered`` row that came back ``unfilled``/
+        ``rejected``/``error`` with a confirmed zero fill never holds any
+        wallet tokens either. Including either would hide a token from
+        wallet reconciliation for no reason -- and since a given
+        ``token_id`` is NOT unique to the pilot (the SAME token can also be
+        the main live book's own position), over-excluding risks masking
+        one of the bot's own real positions from reconciliation. A
+        ``status='unknown'`` row IS included (even though its fill is
+        unconfirmed) because it may hold wallet tokens -- excluding it
+        would risk the opposite failure (flagging a genuine pilot holding
+        as an orphan) until the per-poll reconciliation step resolves it.
 
         These are real wallet holdings that the existing live-trading
         machinery must never touch: ``order_manager.py``'s wallet
@@ -2236,7 +2345,8 @@ class Database:
         with self._lock:
             cur = self._conn.execute(
                 "SELECT DISTINCT token_id FROM fav_pilot_orders "
-                "WHERE mode='live' AND token_id IS NOT NULL"
+                "WHERE mode='live' AND decision='entered' AND token_id IS NOT NULL "
+                "AND (COALESCE(filled_contracts, 0) > 0 OR status='unknown')"
             )
             return {row[0] for row in cur.fetchall()}
 
@@ -2255,6 +2365,42 @@ class Database:
                 (day,),
             )
             return float(cur.fetchone()[0])
+
+    def fav_pilot_unknown_live_orders(self) -> list[dict]:
+        """Return every ``mode='live' decision='entered' status='unknown'``
+        row -- issue #1554's per-poll reconciliation target (amended
+        2026-12-06): rows whose fill outcome could not be confirmed when
+        the order was placed (fill-lookup failure, or a submit exception
+        that may still have reached the exchange)."""
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM fav_pilot_orders "
+                "WHERE mode='live' AND decision='entered' AND status='unknown'"
+            )
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
+
+    def fav_pilot_update_fill(
+        self,
+        row_id: int,
+        *,
+        status: str,
+        filled_contracts: "float | None",
+        avg_fill_price_cents: "float | None",
+        fee_usd: "float | None",
+    ) -> None:
+        """Patch an existing row's fill result (issue #1554's per-poll
+        reconciliation of a ``status='unknown'`` row), keyed by its own
+        ``fav_pilot_orders.id`` primary key. Only the fill-related columns
+        are touched -- ``decision``/``mode``/caps fields are never altered
+        by a reconciliation pass."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE fav_pilot_orders SET status=?, filled_contracts=?, "
+                "avg_fill_price_cents=?, fee_usd=? WHERE id=?",
+                (status, filled_contracts, avg_fill_price_cents, fee_usd, row_id),
+            )
+            self._conn.commit()
 
     def fav_pilot_unsettled_entered(self) -> list[dict]:
         """Return every ``entered`` pilot row not yet settled, for
