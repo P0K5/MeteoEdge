@@ -480,3 +480,34 @@ class TestFavPilotConfigKeys:
         assert get_live_config(db)["FAV_PILOT_MODE"] == "off"
         db.set_config("FAV_PILOT_MODE", "paper")
         assert get_live_config(db)["FAV_PILOT_MODE"] == "paper"
+
+    def test_fav_pilot_mode_description_mentions_live_executes_real_orders(self, api_client):
+        """FAV_PILOT_MODE description must clearly state that live mode places real orders (issue #1564)."""
+        client, _ = api_client
+        data = client.get("/api/config").json()
+        desc = data["pilot"]["FAV_PILOT_MODE"]["description"]
+        # The description must mention that live places REAL orders
+        assert "REAL" in desc and "orders" in desc.lower()
+        assert "wallet funds" in desc.lower()
+        # The description must NOT say "not implemented"
+        assert "not implemented" not in desc.lower()
+
+    def test_fav_pilot_daily_loss_limit_description_updated(self, api_client):
+        """FAV_PILOT_DAILY_LOSS_LIMIT_USD description must not mention 'reserved' (issue #1564)."""
+        client, _ = api_client
+        data = client.get("/api/config").json()
+        desc = data["pilot"]["FAV_PILOT_DAILY_LOSS_LIMIT_USD"]["description"]
+        # The description must NOT say "reserved, used by #1554"
+        assert "reserved" not in desc.lower()
+        # The description should mention the kill switch
+        assert "kill switch" in desc.lower()
+
+    def test_fav_pilot_max_slippage_description_updated(self, api_client):
+        """FAV_PILOT_MAX_SLIPPAGE_CENTS description must not mention 'reserved' (issue #1564)."""
+        client, _ = api_client
+        data = client.get("/api/config").json()
+        desc = data["pilot"]["FAV_PILOT_MAX_SLIPPAGE_CENTS"]["description"]
+        # The description must NOT say "reserved, used by #1554"
+        assert "reserved" not in desc.lower()
+        # The description should mention ask or fill
+        assert "ask" in desc.lower() or "fill" in desc.lower()

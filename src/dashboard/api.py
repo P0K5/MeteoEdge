@@ -2837,7 +2837,7 @@ _CONFIG_META: dict[str, dict] = {
         "max": 23,
     },
     "FAV_PILOT_MODE": {
-        "description": "H4 favourite-rule pilot engine (issue #1553, epic #1558): 'off' writes zero rows and changes no behaviour; 'paper' records decisions/paper fills from the pre-registered favourite-longshot rule (#1545) with no real orders; 'live' is not implemented by this issue -- behaves like 'off' and logs one WARNING (real execution ships in #1554).",
+        "description": "H4 favourite-rule pilot (epic #1558). off = disabled. paper = records decisions and paper fills, no orders. live = places REAL immediate-or-cancel orders with wallet funds (needs the bot running --live and a funded wallet). Switch to live only by explicit decision.",
         "type": "enum",
         "group": "pilot",
         "options": ["off", "paper", "live"],
@@ -2885,14 +2885,14 @@ _CONFIG_META: dict[str, dict] = {
         "max": 1000.0,
     },
     "FAV_PILOT_DAILY_LOSS_LIMIT_USD": {
-        "description": "Daily pilot loss that trips the kill switch and sets FAV_PILOT_MODE to off -- reserved, used by #1554",
+        "description": "Realized pilot loss (USD) in one UTC day that trips the kill switch and sets FAV_PILOT_MODE to off.",
         "type": "float",
         "group": "pilot",
         "min": 5.0,
         "max": 500.0,
     },
     "FAV_PILOT_MAX_SLIPPAGE_CENTS": {
-        "description": "Maximum allowed slippage on a pilot live fill, in cents -- reserved, used by #1554",
+        "description": "Max cents above the quoted ask a live pilot order may fill at (0 = only at the quoted ask or better).",
         "type": "int",
         "group": "pilot",
         "min": 0,
