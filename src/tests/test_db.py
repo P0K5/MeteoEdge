@@ -2087,6 +2087,26 @@ class TestFavPilotOpenExposureUsdUsesFilledStake:
                            stake_usd=7.0, fee_usd=None)
         assert db.fav_pilot_open_exposure_usd() == pytest.approx(12.0)
 
+    def test_filled_with_null_price_falls_back_to_limit_price(self):
+        """Amended 2026-12-06, point 5: filled_contracts>0 but a NULL
+        avg_fill_price_cents (defensive -- should no longer happen given
+        LiveTrader's own fix, but guarded here too) must NOT price at $0.
+        Falls back to quoted_ask_cents + max_slippage_cents."""
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="live", status="filled",
+                           filled_contracts=5.0, avg_fill_price_cents=None,
+                           quoted_ask_cents=85, stake_usd=5.0, fee_usd=0.0)
+        # limit = 85 + 2 = 87c -> 5.0 * 87 / 100 = 4.35
+        assert db.fav_pilot_open_exposure_usd(max_slippage_cents=2) == pytest.approx(4.35)
+
+    def test_filled_with_null_price_and_zero_slippage_default(self):
+        db = _db()
+        _insert_pilot_row(db, "T-1", mode="live", status="partial",
+                           filled_contracts=2.0, avg_fill_price_cents=None,
+                           quoted_ask_cents=90, stake_usd=5.0, fee_usd=0.0)
+        # default max_slippage_cents=0 -> limit = 90c -> 2.0 * 90 / 100 = 1.8
+        assert db.fav_pilot_open_exposure_usd() == pytest.approx(1.8)
+
     def test_paper_fill_unchanged(self):
         db = _db()
         _insert_pilot_row(db, "T-1", mode="paper", status="paper",

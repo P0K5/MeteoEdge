@@ -577,7 +577,7 @@ def _run_favourite_pilot(
             skip_reason = CAP_CITY_DAY
         elif db.fav_pilot_entries_count_day(decided_date) >= max_per_day:
             skip_reason = CAP_DAILY
-        elif db.fav_pilot_open_exposure_usd() + stake_usd > max_open_exposure:
+        elif db.fav_pilot_open_exposure_usd(max_slippage_cents) + stake_usd > max_open_exposure:
             skip_reason = CAP_EXPOSURE
         elif live_execution and _main_book_overlap(db, station, ticker, side, market_date, token_id):
             # Amended 2026-12-06 (#1562 review, point 3): never enter a
@@ -656,6 +656,16 @@ def settle_pilot_orders(
     them now would guess a PnL from a fill that might not even exist.
     They become eligible again once the per-poll reconciliation step
     (``_reconcile_unknown_live_orders``) resolves them to a real status.
+
+    Amended 2026-12-06, point 5 (second review of PR #1562): a row with
+    ``filled_contracts > 0`` but a NULL ``avg_fill_price_cents`` (should no
+    longer happen now that ``LiveTrader.place_ioc_buy`` falls back to the
+    limit price itself, but defended here too against any row written
+    before that fix) no longer prices itself at $0 (``or 0.0``) -- it
+    falls back to the same conservative limit-price estimate
+    (``quoted_ask_cents + FAV_PILOT_MAX_SLIPPAGE_CENTS``) used by
+    ``fav_pilot_open_exposure_usd``. Pricing a real fill at $0 would hide
+    a real loss from the daily-loss kill switch (and overstate a win).
     """
     if db is None:
         return {"settled": 0, "pending": 0}
@@ -663,6 +673,11 @@ def settle_pilot_orders(
     rows = [r for r in db.fav_pilot_unsettled_entered() if r.get("status") != "unknown"]
     if not rows:
         return {"settled": 0, "pending": 0}
+
+    live_cfg = get_live_config(db)
+    max_slippage_cents = int(
+        live_cfg.get("FAV_PILOT_MAX_SLIPPAGE_CENTS", CONFIG_DEFAULTS["FAV_PILOT_MAX_SLIPPAGE_CENTS"])
+    )
 
     tickers = {row["ticker"] for row in rows}
     outcomes = load_outcomes(tickers, db_path=db_path, gamma_cache_path=gamma_cache_path)
@@ -677,7 +692,15 @@ def settle_pilot_orders(
         side = row.get("side")
         won = bool(resolved_yes) if side == "YES" else not bool(resolved_yes)
         filled_contracts = row.get("filled_contracts") or 0.0
-        avg_fill_price = (row.get("avg_fill_price_cents") or 0.0) / 100.0
+        avg_fill_price_cents = row.get("avg_fill_price_cents")
+        if not avg_fill_price_cents and filled_contracts > 0:
+            avg_fill_price_cents = (row.get("quoted_ask_cents") or 0) + max_slippage_cents
+            log.warning(
+                "[favourite_pilot] pilot order id=%s ticker=%s has filled_contracts>0 but no "
+                "avg_fill_price_cents at settle time -- using limit price %sc as the conservative fallback",
+                row.get("id"), row.get("ticker"), avg_fill_price_cents,
+            )
+        avg_fill_price = (avg_fill_price_cents or 0.0) / 100.0
         fee_usd = row.get("fee_usd") or 0.0
         pnl_usd = (
             filled_contracts * (1.0 if won else 0.0)
@@ -705,7 +728,7 @@ def settle_pilot_orders(
     # before each live order) -- a losing day's switch should trip right
     # after settle.py runs, not wait for the next poll's live-entry attempt.
     try:
-        _maybe_trip_kill_switch(db, get_live_config(db), now)
+        _maybe_trip_kill_switch(db, live_cfg, now)
     except Exception:
         log.exception("[favourite_pilot] kill-switch check after settle failed")
 
@@ -1018,7 +1041,10 @@ def section(db, today) -> "tuple[list[str], dict]":
         lines.extend(_build_live_fill_quality_lines(db))
 
         lines.append("  Money:")
-        open_exposure = db.fav_pilot_open_exposure_usd()
+        max_slippage_cents = int(
+            live.get("FAV_PILOT_MAX_SLIPPAGE_CENTS", CONFIG_DEFAULTS["FAV_PILOT_MAX_SLIPPAGE_CENTS"])
+        )
+        open_exposure = db.fav_pilot_open_exposure_usd(max_slippage_cents)
         max_open_exposure = float(
             live.get("FAV_PILOT_MAX_OPEN_EXPOSURE_USD", CONFIG_DEFAULTS["FAV_PILOT_MAX_OPEN_EXPOSURE_USD"])
         )

@@ -2283,7 +2283,7 @@ class Database:
             )
             return cur.fetchone()[0]
 
-    def fav_pilot_open_exposure_usd(self) -> float:
+    def fav_pilot_open_exposure_usd(self, max_slippage_cents: int = 0) -> float:
         """Sum the ACTUAL filled stake of every ``entered`` pilot row not
         yet settled -- the ``cap_exposure`` gate, checked third.
 
@@ -2301,14 +2301,30 @@ class Database:
         ``stake_usd`` (the conservative, worst-case assumption -- never
         treated as zero exposure just because the fill couldn't be
         confirmed) until the per-poll reconciliation step resolves it.
+
+        Amended 2026-12-06, point 5 (second review of PR #1562): defensive
+        fallback for a row with ``filled_contracts > 0`` but a NULL
+        ``avg_fill_price_cents`` (should no longer happen now that
+        ``LiveTrader.place_ioc_buy`` itself falls back to the limit price --
+        see its docstring -- but this guards any row written before that
+        fix, or by a future bug) -- such a row would otherwise price itself
+        at $0 (``COALESCE(avg_fill_price_cents, 0)``), silently hiding real
+        exposure. Falls back to the same conservative limit-price estimate:
+        ``quoted_ask_cents + max_slippage_cents``. *max_slippage_cents*
+        should be the caller's current ``FAV_PILOT_MAX_SLIPPAGE_CENTS``
+        (defaults to 0, matching that key's own default).
         """
         with self._lock:
             cur = self._conn.execute(
                 "SELECT COALESCE(SUM("
-                "CASE WHEN status='unknown' THEN stake_usd "
+                "CASE "
+                "WHEN status='unknown' THEN stake_usd "
+                "WHEN COALESCE(filled_contracts, 0) > 0 AND avg_fill_price_cents IS NULL "
+                "THEN filled_contracts * (quoted_ask_cents + ?) / 100.0 "
                 "ELSE COALESCE(filled_contracts, 0) * COALESCE(avg_fill_price_cents, 0) / 100.0 "
                 "END), 0) "
-                "FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL"
+                "FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL",
+                (max_slippage_cents,),
             )
             return float(cur.fetchone()[0])
 

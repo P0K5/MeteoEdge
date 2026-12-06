@@ -160,8 +160,13 @@ class LiveTrader:
             dict with keys ``order_id`` (str or None), ``status``
             (``"filled"``/``"partial"``/``"unfilled"``/``"rejected"``/
             ``"error"``/``"unknown"``), ``filled_contracts`` (float),
-            ``avg_fill_price_cents`` (float or None), and ``error`` (str or
-            None, set only on ``"error"``/``"rejected"``/``"unknown"``).
+            ``avg_fill_price_cents`` (float or None -- None only when
+            ``filled_contracts`` is 0; amended 2026-12-06, point 5: when
+            ``filled_contracts > 0`` this is NEVER None, even if the cost
+            lookup fails -- it falls back to ``limit_price_cents``, logged
+            at WARNING, so exposure/settle PnL downstream never silently
+            reads a real fill as $0), and ``error`` (str or None, set only
+            on ``"error"``/``"rejected"``/``"unknown"``).
 
         **``unknown`` (amended 2026-12-06, issue #1554's real-money-safety
         review).** Used whenever the fill outcome genuinely cannot be
@@ -256,7 +261,21 @@ class LiveTrader:
             }
 
         fill_cost_usd = self.get_order_fill_cost_usd(order_id)  # never raises -- 0.0 on its own failure
-        avg_fill_price_cents = round((fill_cost_usd / filled_contracts) * 100, 4) if fill_cost_usd else None
+        if fill_cost_usd:
+            avg_fill_price_cents = round((fill_cost_usd / filled_contracts) * 100, 4)
+        else:
+            # Amended 2026-12-06 (#1562 review, point 5): contracts ARE
+            # filled but the cost lookup returned 0/failed -- this must
+            # NEVER be None (None/0 downstream reads as $0 exposure and $0
+            # settle PnL, hiding real losses from the kill switch). A BUY
+            # never fills above its own limit price, so the limit is a
+            # safe, conservative (never understates cost) upper bound.
+            avg_fill_price_cents = float(limit_price_cents)
+            log.warning(
+                "[pilot-live] order %s... filled %.4f contracts but cost lookup "
+                "returned 0/failed -- using limit price %sc as the conservative fill price",
+                order_id[:12], filled_contracts, limit_price_cents,
+            )
         status = "filled" if filled_contracts >= size - 1e-6 else "partial"
         return {
             "order_id": order_id, "status": status,

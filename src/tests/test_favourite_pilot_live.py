@@ -688,3 +688,58 @@ class TestUnknownOrderReconciliation:
         row = _all_fav_pilot_rows(db)["TICK-UNK-SETTLE"]
         assert row["settled_at"] is None
         assert row["status"] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# settle_pilot_orders: filled rows with a NULL price never settle at $0
+# (issue #1554, amended 2026-12-06, second review of PR #1562, point 5)
+# ---------------------------------------------------------------------------
+
+class TestSettleFallsBackToLimitPriceWhenFilledButPriceNull:
+    def _insert_filled_null_price(self, db, ticker="TICK-NULLPRICE", side="YES",
+                                   quoted_ask_cents=85, filled_contracts=5.0, fee_usd=0.0):
+        db.insert_fav_pilot_order(
+            decided_at="2026-12-04T12:00:00+00:00", station="KORD", ticker=ticker,
+            token_id=f"{ticker}-tok", market_date="2026-12-04", side=side,
+            quoted_ask_cents=quoted_ask_cents, mode="live", decision="entered",
+            stake_usd=5.0, requested_contracts=filled_contracts,
+            order_id="0xfilled-nullprice", status="filled",
+            filled_contracts=filled_contracts, avg_fill_price_cents=None, fee_usd=fee_usd,
+        )
+
+    def test_loss_priced_at_limit_not_zero(self):
+        """A losing fill priced at $0 would read as PnL=0 (hidden from the
+        kill switch) instead of the real loss -- must price at the limit
+        (quoted_ask + slippage) instead."""
+        db = _db()
+        _set(db, FAV_PILOT_MAX_SLIPPAGE_CENTS=2)
+        self._insert_filled_null_price(db, side="YES", quoted_ask_cents=85, filled_contracts=5.0, fee_usd=0.1)
+
+        with patch("src.strategy.favourite_pilot.load_outcomes", return_value={"TICK-NULLPRICE": False}):
+            summary = settle_pilot_orders(db)
+
+        assert summary == {"settled": 1, "pending": 0}
+        row = _all_fav_pilot_rows(db)["TICK-NULLPRICE"]
+        # won=False (side YES, market resolved NO) -> pnl = 0 - 5.0*0.87 - 0.1 = -4.45
+        assert row["pnl_usd"] == pytest.approx(-4.45)
+        assert row["pnl_usd"] != 0.0
+
+    def test_win_priced_correctly_not_overstated(self):
+        db = _db()
+        _set(db, FAV_PILOT_MAX_SLIPPAGE_CENTS=0)
+        self._insert_filled_null_price(db, side="YES", quoted_ask_cents=90, filled_contracts=5.0, fee_usd=0.05)
+
+        with patch("src.strategy.favourite_pilot.load_outcomes", return_value={"TICK-NULLPRICE": True}):
+            settle_pilot_orders(db)
+
+        row = _all_fav_pilot_rows(db)["TICK-NULLPRICE"]
+        # won=True -> pnl = 5.0*1.0 - 5.0*0.90 - 0.05 = 0.45 (NOT 5.0 - 0 - 0.05, which
+        # is what a $0 fill price would wrongly produce).
+        assert row["pnl_usd"] == pytest.approx(0.45)
+
+    def test_exposure_also_uses_fallback_before_settlement(self):
+        """Same row, before settling: fav_pilot_open_exposure_usd must not
+        read it as $0 exposure either."""
+        db = _db()
+        self._insert_filled_null_price(db, quoted_ask_cents=85, filled_contracts=5.0)
+        assert db.fav_pilot_open_exposure_usd(max_slippage_cents=2) == pytest.approx(5.0 * 0.87)

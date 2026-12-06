@@ -12,6 +12,7 @@ Covers the acceptance criteria verbatim:
 """
 from unittest.mock import MagicMock
 
+import pytest
 from py_clob_client_v2.clob_types import OrderType
 
 from src.execution.live_trader import LiveTrader
@@ -165,6 +166,45 @@ class TestUnknownOnFillLookupFailure:
         assert result["status"] == "unknown"
         assert result["filled_contracts"] == 0.0
         assert "lookup failed" in result["error"]
+
+
+class TestFillPriceNeverNoneWhenFilled:
+    """Amended 2026-12-06 (second review of PR #1562, point 5): when
+    filled_contracts > 0 but the cost lookup returns 0/fails,
+    avg_fill_price_cents must fall back to the limit price (a BUY never
+    fills above its limit), never None/0 -- None/0 downstream reads as $0
+    exposure and $0 settle PnL, hiding real losses from the kill switch."""
+
+    def test_full_fill_with_failed_cost_lookup_uses_limit_price(self, caplog):
+        import logging
+        trader = _trader()
+        _set_order_lookup(trader, size_matched=5.882352941176471)
+        trader.get_order_fill_cost_usd = MagicMock(return_value=0.0)  # lookup failed/returned 0
+        with caplog.at_level(logging.WARNING, logger="src.execution.live_trader"):
+            result = trader.place_ioc_buy("tok-1", 85, 5.0)
+        assert result["status"] == "filled"
+        assert result["filled_contracts"] == pytest.approx(5.882352941176471)
+        assert result["avg_fill_price_cents"] == 85.0  # the limit price, never None
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("cost lookup" in r.getMessage() for r in warnings)
+
+    def test_partial_fill_with_failed_cost_lookup_uses_limit_price(self):
+        trader = _trader()
+        _set_order_lookup(trader, size_matched=2.0)
+        trader.get_order_fill_cost_usd = MagicMock(return_value=0.0)
+        result = trader.place_ioc_buy("tok-1", 85, 5.0)
+        assert result["status"] == "partial"
+        assert result["filled_contracts"] == 2.0
+        assert result["avg_fill_price_cents"] == 85.0
+
+    def test_limit_price_fallback_uses_the_actual_limit_passed_in(self):
+        """The fallback is limit_price_cents, not the quoted ask -- e.g.
+        with slippage, the limit used for this specific order."""
+        trader = _trader()
+        _set_order_lookup(trader, size_matched=5.0)
+        trader.get_order_fill_cost_usd = MagicMock(return_value=0.0)
+        result = trader.place_ioc_buy("tok-1", 87, 5.0)  # ask 85 + 2c slippage
+        assert result["avg_fill_price_cents"] == 87.0
 
 
 class TestNeverWritesDbOrOpenPositions:
