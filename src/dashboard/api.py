@@ -71,6 +71,7 @@ from src.model.residual_correction import (
     compute_residual_stats,
     compute_residual_stats_per_pair,
 )
+from src.scripts.favourite_rule_eval import clustered_bootstrap
 from src.data.archive_db import ArchiveDatabase
 from src.data.db import Database, compute_win_rate
 from src.data.nws import fetch_nws_forecast_high
@@ -3065,6 +3066,322 @@ def patch_config(req: ConfigPatchRequest) -> dict:
     _db.set_config(key, serialised)
 
     return _build_param_entry(key, serialised)
+
+
+# ---------------------------------------------------------------------------
+# Favourite-rule pilot (H4) dashboard endpoints (issue #1557, epic #1558)
+# ---------------------------------------------------------------------------
+#
+# Design spec: docs/design/dashboard-pilot-tab.md (#1556, amended 2026-12-05
+# per #1559's decisions). Read-only on fav_pilot_orders / fav_pilot_benchmark
+# / bot_config -- no snapshot-log scan happens in any of these three request
+# handlers. The one thing that *does* scan logs/snapshots for this feature,
+# favourite_pilot.compute_h4_benchmark, runs once a day from the daily
+# health report (#1555) and persists its result to fav_pilot_benchmark --
+# /api/pilot/equity below only ever reads that persisted table.
+
+
+def _fav_pilot_today_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _fav_pilot_mode_block(
+    db,
+    mode: str,
+    today_str: str,
+    *,
+    max_trades_per_day: int,
+    max_open_exposure_usd: float,
+    daily_loss_limit_usd: float,
+) -> dict:
+    """Build the ``paper``/``live`` block of ``GET /api/pilot/summary``.
+
+    ``has_run`` (any row ever decided in *mode*) is what the frontend uses
+    to distinguish "never run" from "ran, nothing to show yet" -- every
+    other field in the block stays ``None`` until ``has_run`` is true, per
+    the design spec's payload section.
+    """
+    has_run = bool(
+        db.query_rows("SELECT 1 FROM fav_pilot_orders WHERE mode=? LIMIT 1", (mode,))
+    )
+    block: dict = {
+        "has_run": has_run,
+        "realized_pnl_usd": None,
+        "roi_per_entry": None,
+        "fill_rate": None,
+        "mean_slippage_cents": None,
+        "open_exposure_usd": None,
+        "open_exposure_cap_usd": max_open_exposure_usd,
+        "entries_today": None,
+        "entries_today_cap": max_trades_per_day,
+        "pnl_today_usd": None,
+        "pnl_today_loss_limit_usd": daily_loss_limit_usd,
+    }
+    if not has_run:
+        return block
+
+    # Realized PnL + clustered-bootstrap ROI/entry -- same shape and cost
+    # class as favourite_pilot._clustered_roi_summary (#1555's health
+    # report), re-derived here rather than imported since that helper is
+    # module-private to favourite_pilot.py. One mode-grouped-by-construction
+    # query (db.fav_pilot_settled_rows(mode)) against a table that holds at
+    # most a few hundred rows at this pilot's volume (<=20 entries/day) --
+    # trivial even with the bootstrap's 2000 resamples (design spec's own
+    # "Tech constraint" sign-off, confirmed at implementation time).
+    settled_rows = db.fav_pilot_settled_rows(mode)
+    block["realized_pnl_usd"] = float(sum(
+        r["pnl_usd"] for r in settled_rows if r["pnl_usd"] is not None
+    ))
+    boot_rows = [
+        {"roi": r["pnl_usd"] / r["stake_usd"], "cluster_key": (r["station"], r["market_date"])}
+        for r in settled_rows
+        if r["pnl_usd"] is not None and r["stake_usd"]
+    ]
+    boot = clustered_bootstrap(boot_rows, n_resamples=2000)
+    block["roi_per_entry"] = {
+        "value": boot["mean_roi"],
+        "n": boot["n"],
+        # CI only once n>=30 (#1545's own convention) -- never a CI computed
+        # on fewer points shown with the same visual confidence as one that is.
+        "ci_low": boot["ci_lo"] if boot["n"] >= 30 else None,
+        "ci_high": boot["ci_hi"] if boot["n"] >= 30 else None,
+    }
+
+    # fill_rate/mean_slippage_cents stay null for 'paper' always (paper
+    # fills are simulated at the quoted ask -- a fake precision reading, not
+    # a real measurement, per the design spec).
+    if mode == "live":
+        live_rows = db.query_rows(
+            "SELECT status, quoted_ask_cents, avg_fill_price_cents FROM fav_pilot_orders "
+            "WHERE mode='live' AND decision='entered'"
+        )
+        if live_rows:
+            filled_or_partial = sum(1 for r in live_rows if r["status"] in ("filled", "partial"))
+            block["fill_rate"] = filled_or_partial / len(live_rows)
+            slippages = [
+                r["avg_fill_price_cents"] - r["quoted_ask_cents"]
+                for r in live_rows
+                if r["status"] in ("filled", "partial")
+                and r["avg_fill_price_cents"] is not None
+                and r["quoted_ask_cents"] is not None
+            ]
+            if slippages:
+                block["mean_slippage_cents"] = sum(slippages) / len(slippages)
+
+    open_exposure_row = db.query_rows(
+        "SELECT COALESCE(SUM(stake_usd), 0) FROM fav_pilot_orders "
+        "WHERE decision='entered' AND settled_at IS NULL AND mode=?",
+        (mode,),
+    )
+    block["open_exposure_usd"] = float(open_exposure_row[0][0]) if open_exposure_row else 0.0
+
+    entries_today_row = db.query_rows(
+        "SELECT COUNT(*) FROM fav_pilot_orders WHERE decision='entered' AND mode=? "
+        "AND substr(decided_at,1,10)=?",
+        (mode, today_str),
+    )
+    block["entries_today"] = int(entries_today_row[0][0]) if entries_today_row else 0
+
+    pnl_today_row = db.query_rows(
+        "SELECT COALESCE(SUM(pnl_usd), 0) FROM fav_pilot_orders "
+        "WHERE mode=? AND settled_at IS NOT NULL AND substr(settled_at,1,10)=?",
+        (mode, today_str),
+    )
+    block["pnl_today_usd"] = float(pnl_today_row[0][0]) if pnl_today_row else 0.0
+
+    return block
+
+
+@app.get("/api/pilot/summary")
+def pilot_summary() -> dict:
+    """Favourite-rule-pilot (H4) status header + KPI tiles data, per mode.
+
+    ``kill_switch``/``mode_source`` read the proposed (not yet implemented
+    -- #1554) ``FAV_PILOT_KILL_SWITCH_TRIPPED_AT``/``_REASON`` bot_config
+    keys via plain ``get_config()`` (never raising if absent); until #1554
+    starts writing them this degrades gracefully to
+    ``{"tripped": false, "tripped_at": null, "reason": null}`` and
+    ``mode_source: "user"`` -- the frontend's plain OFF badge, no kill-switch
+    banner, per the issue's amendment.
+    """
+    if _db is None:
+        raise HTTPException(status_code=503, detail="Database not initialised")
+
+    live = get_live_config(_db)
+    mode = live.get("FAV_PILOT_MODE", CONFIG_DEFAULTS["FAV_PILOT_MODE"])
+
+    tripped_at = _db.get_config("FAV_PILOT_KILL_SWITCH_TRIPPED_AT")
+    reason = _db.get_config("FAV_PILOT_KILL_SWITCH_REASON") if tripped_at else None
+    kill_switch = {"tripped": bool(tripped_at), "tripped_at": tripped_at, "reason": reason}
+
+    max_trades_per_day = int(
+        live.get("FAV_PILOT_MAX_TRADES_PER_DAY", CONFIG_DEFAULTS["FAV_PILOT_MAX_TRADES_PER_DAY"])
+    )
+    max_open_exposure_usd = float(
+        live.get("FAV_PILOT_MAX_OPEN_EXPOSURE_USD", CONFIG_DEFAULTS["FAV_PILOT_MAX_OPEN_EXPOSURE_USD"])
+    )
+    daily_loss_limit_usd = float(
+        live.get("FAV_PILOT_DAILY_LOSS_LIMIT_USD", CONFIG_DEFAULTS["FAV_PILOT_DAILY_LOSS_LIMIT_USD"])
+    )
+    today_str = _fav_pilot_today_utc()
+
+    block_kwargs = dict(
+        max_trades_per_day=max_trades_per_day,
+        max_open_exposure_usd=max_open_exposure_usd,
+        daily_loss_limit_usd=daily_loss_limit_usd,
+    )
+    return {
+        "mode": mode,
+        # Simplification, flagged for the Tech Lead PM: mode_source is
+        # derived purely from whether the kill switch is CURRENTLY tripped,
+        # not from any stored history of why the mode last changed -- #1554
+        # (which will write the kill-switch keys) is the right place to add
+        # a real mode_source history if that distinction turns out to matter
+        # beyond today's single OFF-badge-vs-banner decision.
+        "mode_source": "kill_switch" if kill_switch["tripped"] else "user",
+        "kill_switch": kill_switch,
+        "caps": {
+            "stake_usd": float(live.get("FAV_PILOT_STAKE_USD", CONFIG_DEFAULTS["FAV_PILOT_STAKE_USD"])),
+            "ask_min_cents": int(live.get("FAV_PILOT_ASK_MIN_CENTS", CONFIG_DEFAULTS["FAV_PILOT_ASK_MIN_CENTS"])),
+            "ask_max_cents": int(live.get("FAV_PILOT_ASK_MAX_CENTS", CONFIG_DEFAULTS["FAV_PILOT_ASK_MAX_CENTS"])),
+            "max_per_city_day": int(
+                live.get("FAV_PILOT_MAX_PER_CITY_DAY", CONFIG_DEFAULTS["FAV_PILOT_MAX_PER_CITY_DAY"])
+            ),
+            "max_trades_per_day": max_trades_per_day,
+            "max_open_exposure_usd": max_open_exposure_usd,
+            "daily_loss_limit_usd": daily_loss_limit_usd,
+            "max_slippage_cents": int(
+                live.get("FAV_PILOT_MAX_SLIPPAGE_CENTS", CONFIG_DEFAULTS["FAV_PILOT_MAX_SLIPPAGE_CENTS"])
+            ),
+        },
+        "paper": _fav_pilot_mode_block(_db, "paper", today_str, **block_kwargs),
+        "live": _fav_pilot_mode_block(_db, "live", today_str, **block_kwargs),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/pilot/decisions")
+def pilot_decisions(
+    limit: int = 50,
+    mode: "str | None" = None,
+    decision: "str | None" = None,
+    settled: "bool | None" = None,
+) -> list[dict]:
+    """Recent favourite-pilot decisions, newest first by ``decided_at``.
+
+    ``mode``/``decision`` are optional exact-match filters; ``settled``
+    filters on ``settled_at IS (NOT) NULL``. One endpoint serves the Recent
+    decisions table (no filters), Open positions
+    (``decision=entered&settled=false``) and Settled results
+    (``decision=entered&settled=true``) per the design spec, rather than
+    three separate endpoints. Every field is a direct passthrough of a
+    ``fav_pilot_orders`` column except ``slippage_cents``, computed here
+    (never client-side) so the "paper has no real slippage" rule lives in
+    one place.
+    """
+    if _db is None:
+        raise HTTPException(status_code=503, detail="Database not initialised")
+    if mode is not None and mode not in ("paper", "live"):
+        raise HTTPException(status_code=400, detail=f"Invalid mode: {mode!r}")
+    if decision is not None and decision not in ("entered", "skipped"):
+        raise HTTPException(status_code=400, detail=f"Invalid decision: {decision!r}")
+
+    clauses: list[str] = []
+    params: list = []
+    if mode is not None:
+        clauses.append("mode=?")
+        params.append(mode)
+    if decision is not None:
+        clauses.append("decision=?")
+        params.append(decision)
+    if settled is True:
+        clauses.append("settled_at IS NOT NULL")
+    elif settled is False:
+        clauses.append("settled_at IS NULL")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    safe_limit = max(1, min(limit, 500))
+    rows = _db.query_rows(
+        f"SELECT * FROM fav_pilot_orders {where} ORDER BY decided_at DESC LIMIT ?",
+        (*params, safe_limit),
+    )
+
+    out: list[dict] = []
+    for row in rows:
+        d = dict(row)
+        slippage_cents = None
+        if (
+            d.get("mode") == "live"
+            and d.get("status") in ("filled", "partial")
+            and d.get("avg_fill_price_cents") is not None
+            and d.get("quoted_ask_cents") is not None
+        ):
+            slippage_cents = d["avg_fill_price_cents"] - d["quoted_ask_cents"]
+        d["slippage_cents"] = slippage_cents
+        out.append(d)
+    return out
+
+
+@app.get("/api/pilot/equity")
+def pilot_equity(mode: "str | None" = None, days: "int | None" = None) -> dict:
+    """Cumulative pilot PnL vs the persisted H4 benchmark series.
+
+    ``mode`` defaults to the currently active ``FAV_PILOT_MODE`` (falling
+    back to ``paper`` when the pilot is off or the value is unrecognised --
+    there is no settled history to chart for a mode that never ran).
+    ``days`` optionally restricts which points are RETURNED to the most
+    recent N days -- the cumulative totals themselves are always computed
+    over the mode's full settled history and never reset at that window
+    boundary, so a ``days`` slice shows "where the line is now" rather than
+    a misleading re-based-to-zero chart (per the design spec's "no
+    date-range control in v1" note).
+
+    ``h4_benchmark`` reads ``fav_pilot_benchmark`` (#1555/#1561) -- never
+    re-scans ``logs/snapshots`` itself.
+    """
+    if _db is None:
+        raise HTTPException(status_code=503, detail="Database not initialised")
+
+    if mode is None:
+        live = get_live_config(_db)
+        current = live.get("FAV_PILOT_MODE", CONFIG_DEFAULTS["FAV_PILOT_MODE"])
+        mode = current if current in ("paper", "live") else "paper"
+    elif mode not in ("paper", "live"):
+        raise HTTPException(status_code=400, detail=f"Invalid mode: {mode!r}")
+
+    settled_rows = _db.query_rows(
+        "SELECT substr(settled_at,1,10) AS d, pnl_usd FROM fav_pilot_orders "
+        "WHERE decision='entered' AND mode=? AND settled_at IS NOT NULL "
+        "ORDER BY settled_at ASC",
+        (mode,),
+    )
+    daily_pnl: "dict[str, float]" = defaultdict(float)
+    for row in settled_rows:
+        daily_pnl[row["d"]] += row["pnl_usd"] or 0.0
+
+    pilot_series = []
+    cumulative = 0.0
+    for day in sorted(daily_pnl):
+        cumulative += daily_pnl[day]
+        pilot_series.append({"date": day, "cumulative_pnl_usd": round(cumulative, 4)})
+
+    benchmark_series = [
+        {"date": r["date"], "cumulative_pnl_usd": r["cum_pnl_per_stake"]}
+        for r in _db.fav_pilot_benchmark_rows(mode)
+        if r["cum_pnl_per_stake"] is not None
+    ]
+
+    if days is not None and days > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+        pilot_series = [p for p in pilot_series if p["date"] >= cutoff]
+        benchmark_series = [b for b in benchmark_series if b["date"] >= cutoff]
+
+    return {
+        "mode": mode,
+        "series": {"pilot": pilot_series, "h4_benchmark": benchmark_series},
+        "benchmark_methodology": "h4_rule_a_roi_per_trade",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 # ---------------------------------------------------------------------------

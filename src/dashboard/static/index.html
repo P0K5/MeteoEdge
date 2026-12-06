@@ -907,6 +907,68 @@ a,button,input,select{transition:color var(--transition),background var(--transi
 }
 /* ── VISUALLY-HIDDEN UTILITY (accessible column label with no visible text) ── */
 .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}
+
+/* ── PILOT TAB (H4 favourite-rule pilot, issue #1557)
+   Design spec: docs/design/dashboard-pilot-tab.md (#1556, amended per #1559). ── */
+
+/* Status header */
+.pilot-status-row{display:flex;flex-wrap:wrap;gap:var(--space-3);align-items:center;justify-content:space-between;margin-bottom:var(--space-3);}
+.pilot-status-left,.pilot-status-right{display:flex;align-items:center;gap:var(--space-3);flex-wrap:wrap;}
+.pilot-stop-error{font-size:var(--text-xs);color:var(--no);margin-bottom:var(--space-3);}
+
+/* Pilot-scoped mode badge -- new class, NOT a reuse of .side-mode-badge
+   (that axis is per-side live/shadow execution state, a different meaning
+   from "is the whole pilot off/paper/live"). Same structural shape/tokens. */
+.pilot-mode-badge{
+  display:inline-flex;align-items:center;gap:4px;
+  padding:3px 8px;border-radius:var(--radius-full);
+  font-size:var(--text-xs);font-weight:700;letter-spacing:.05em;
+  text-transform:uppercase;
+}
+.pilot-mode-live{background:var(--yes-bg);color:var(--yes);}
+.pilot-mode-paper{background:var(--warn-bg);color:var(--warn);}
+.pilot-mode-off{background:var(--surface-off);color:var(--text);border:1px solid var(--border);letter-spacing:0;text-transform:none;font-weight:600;}
+
+/* Kill-switch banner -- red family, matches the "this needs you" vocabulary. */
+.pilot-kill-banner{
+  display:flex;align-items:center;gap:var(--space-2);
+  padding:var(--space-3) var(--space-4);
+  background:var(--no-bg);color:var(--no);
+  border-radius:var(--radius-md);font-weight:600;font-size:var(--text-sm);
+  margin-bottom:var(--space-3);
+}
+
+/* KPI tiles -- reuse .prob-row/.prob-item verbatim, extended 5-up -> 7-up.
+   Scoped class so the shared .prob-row's existing nth-child(5n) orphan rule
+   (used by other 5-tile rows elsewhere) is never touched. */
+.pilot-kpi-row{grid-template-columns:1fr 1fr 1fr 1fr 1fr 1fr 1fr;}
+@media(max-width:768px){.pilot-kpi-row{grid-template-columns:1fr 1fr 1fr;}}
+@media(max-width:600px){
+  .pilot-kpi-row{grid-template-columns:1fr 1fr;}
+  .pilot-kpi-row>.prob-item:last-child:nth-child(7n){grid-column:1/-1;}
+}
+.pilot-kpi-tile{}
+.pilot-kpi-note{font-size:10px;color:var(--muted);margin-top:3px;}
+.pilot-history-link{margin:var(--space-2) 0 var(--space-4);}
+.pilot-history-heading{font-size:var(--text-sm);font-weight:700;margin:var(--space-2) 0;display:flex;align-items:center;gap:var(--space-2);}
+
+/* Bounded usage bars (exposure/cap, entries/cap, PnL/loss-limit) -- same
+   structural shape as .emos-progress-bar/.emos-progress-fill, with a 3rd
+   "over cap" color state added (one-line addition, not a new pattern). */
+.pilot-bar{height:6px;border-radius:var(--radius-full);background:var(--surface-off);overflow:hidden;margin-top:4px;}
+.pilot-bar-fill{height:100%;border-radius:var(--radius-full);transition:width 0.4s ease;}
+.pilot-bar-fill.ok{background:var(--yes);}
+.pilot-bar-fill.warn{background:var(--warn);}
+.pilot-bar-fill.over{background:var(--no);}
+
+/* Recent decisions: Decision pill + Reason/Status text, mode chip. */
+.pilot-decision-entered,.pilot-decision-skipped{
+  font-size:var(--text-xs);font-weight:700;padding:2px 8px;border-radius:var(--radius-full);
+}
+.pilot-decision-entered{background:var(--yes-bg);color:var(--yes);}
+.pilot-decision-skipped{background:var(--surface-off);color:var(--text);}
+.pilot-reason-td{color:var(--muted);font-size:var(--text-xs);}
+.pilot-table-error{color:var(--no);text-align:center;padding:var(--space-4);}
 </style>
 </head>
 <body>
@@ -935,6 +997,7 @@ a,button,input,select{transition:color var(--transition),background var(--transi
   <button class="tab-btn" onclick="switchTab('edge')">Edge</button>
   <button class="tab-btn" onclick="switchTab('emos')">EMOS</button>
   <button class="tab-btn" onclick="switchTab('promotion')">Promotion</button>
+  <button class="tab-btn" onclick="switchTab('pilot')">Pilot</button>
   <button class="tab-btn" id="tab-btn-config" onclick="switchTab('config')">Config</button>
 </nav>
 
@@ -1166,6 +1229,141 @@ a,button,input,select{transition:color var(--transition),background var(--transi
         <p>Fetching shadow station+side statistics from the API.</p>
       </div>
     </div>
+  </main>
+</section>
+
+<!-- ── PILOT TAB (H4 favourite-rule pilot, issue #1557) ── -->
+<section id="tab-pilot" class="tab-panel">
+  <main class="main">
+
+  <div class="error-banner" id="pilot-error-banner">
+    <i data-lucide="alert-circle"></i>
+    <span id="pilot-error-text">Could not reach /api/pilot/summary — retrying…</span>
+  </div>
+
+  <!-- STATUS HEADER -->
+  <div class="pilot-status-row">
+    <div class="pilot-status-left">
+      <span class="pilot-mode-badge pilot-mode-off" id="pilot-mode-badge" aria-label="Pilot mode: off">OFF</span>
+    </div>
+    <div class="pilot-status-right">
+      <button class="btn-outline" id="btn-stop-pilot" style="display:none" onclick="stopPilot()" aria-label="Stop the pilot — sets pilot mode to off">
+        <i data-lucide="square"></i><span>Stop pilot</span>
+      </button>
+      <button class="btn-outline" onclick="gotoPilotConfig(event)">
+        <i data-lucide="settings"></i><span>Edit pilot settings →</span>
+      </button>
+    </div>
+  </div>
+  <div class="pilot-stop-error" id="pilot-stop-error"></div>
+
+  <div class="pilot-kill-banner" id="pilot-kill-banner" style="display:none" role="alert">
+    <i data-lucide="alert-octagon"></i>
+    <span id="pilot-kill-banner-text"></span>
+  </div>
+
+  <!-- NEVER-RUN EMPTY STATE -->
+  <div class="empty" id="pilot-never-run" style="display:none">
+    <i data-lucide="pause-circle"></i>
+    <h3>Pilot has never run</h3>
+    <p>Turn it on in paper mode from the Config tab to start recording decisions with no money at risk.</p>
+  </div>
+
+  <div id="pilot-body">
+
+    <!-- KPI TILES -->
+    <div class="prob-row pilot-kpi-row" id="pilot-kpi-row"></div>
+
+    <div class="pilot-history-link" id="pilot-history-link" style="display:none">
+      <button class="btn-outline" id="pilot-history-toggle" onclick="togglePilotHistory()">View paper history →</button>
+    </div>
+    <div id="pilot-history-section" style="display:none">
+      <h3 class="pilot-history-heading" id="pilot-history-heading"></h3>
+      <div class="prob-row pilot-kpi-row" id="pilot-history-row"></div>
+    </div>
+
+    <!-- CUMULATIVE PnL CHART -->
+    <div class="section-hdr">
+      <div class="section-title"><i data-lucide="trending-up"></i>Cumulative PnL vs H4 benchmark</div>
+    </div>
+    <div class="chart-wrap" id="pilot-chart-wrap"><div class="chart-empty">Loading…</div></div>
+
+    <!-- RECENT DECISIONS -->
+    <div class="section-hdr" style="margin-top:var(--space-6)">
+      <div class="section-title"><i data-lucide="list"></i>Recent decisions</div>
+    </div>
+    <div class="table-wrap" role="region" aria-label="Recent pilot decisions">
+      <table role="table" aria-label="Recent pilot decisions">
+        <thead>
+          <tr>
+            <th scope="col">Decided at</th>
+            <th scope="col">Station</th>
+            <th scope="col">Market / bracket</th>
+            <th scope="col">Side</th>
+            <th scope="col">Quoted ask</th>
+            <th scope="col">Decision</th>
+            <th scope="col">Reason</th>
+            <th scope="col">Fill</th>
+            <th scope="col">Slippage</th>
+            <th scope="col">Status</th>
+          </tr>
+        </thead>
+        <tbody id="pilot-decisions-body">
+          <tr><td colspan="10"><div class="empty"><i data-lucide="loader"></i><h3>Loading…</h3></div></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- OPEN POSITIONS -->
+    <div class="section-hdr" style="margin-top:var(--space-6)">
+      <div class="section-title"><i data-lucide="zap"></i>Open positions</div>
+    </div>
+    <div class="table-wrap" role="region" aria-label="Open pilot positions">
+      <table role="table" aria-label="Open pilot positions">
+        <thead>
+          <tr>
+            <th scope="col">Station</th>
+            <th scope="col">Market / bracket</th>
+            <th scope="col">Side</th>
+            <th scope="col">Quoted ask</th>
+            <th scope="col">Stake</th>
+            <th scope="col">Decided at</th>
+            <th scope="col">Status</th>
+          </tr>
+        </thead>
+        <tbody id="pilot-open-body">
+          <tr><td colspan="7"><div class="empty"><i data-lucide="loader"></i><h3>Loading…</h3></div></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- SETTLED RESULTS -->
+    <div class="section-hdr" style="margin-top:var(--space-6)">
+      <div class="section-title"><i data-lucide="check-circle-2"></i>Settled results</div>
+    </div>
+    <div class="table-wrap" role="region" aria-label="Settled pilot results">
+      <table role="table" aria-label="Settled pilot results">
+        <thead>
+          <tr>
+            <th scope="col">Station</th>
+            <th scope="col">Market / bracket</th>
+            <th scope="col">Side</th>
+            <th scope="col">Fill price</th>
+            <th scope="col">Resolved</th>
+            <th scope="col">Won/Lost</th>
+            <th scope="col">PnL</th>
+            <th scope="col">Fee</th>
+            <th scope="col">Settled at</th>
+          </tr>
+        </thead>
+        <tbody id="pilot-settled-body">
+          <tr><td colspan="9"><div class="empty"><i data-lucide="loader"></i><h3>Loading…</h3></div></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+  </div>
+
   </main>
 </section>
 
@@ -2821,6 +3019,520 @@ async function fetchPromotionBar() {
 }
 
 /* ─────────────────────────────────────────
+   PILOT TAB — H4 favourite-rule pilot (issue #1557)
+   Design spec: docs/design/dashboard-pilot-tab.md (#1556, amended per
+   #1559). Data: GET /api/pilot/summary, /api/pilot/decisions,
+   /api/pilot/equity. "Stop pilot" reuses the existing PATCH /api/config
+   plumbing (_patchConfig) rather than a bespoke endpoint.
+   ───────────────────────────────────────── */
+let pilotLoaded = false;
+let pilotIntervalId = null;
+let pilotHistoryOpen = false;
+let _pilotLastSummary = null;
+let _pilotChart = null;
+
+const PILOT_SKIP_REASON_LABELS = {
+  cap_city_day: 'Already traded this city today',
+  cap_daily: 'Daily entry cap reached',
+  cap_exposure: 'Open exposure cap reached',
+};
+
+function _pilotFmtUsd(v) {
+  if (v == null) return '—';
+  const sign = v >= 0 ? '+' : '-';
+  return `${sign}$${Math.abs(v).toFixed(2)}`;
+}
+
+function _pilotFmtPct(v, digits = 2) {
+  if (v == null) return '—';
+  const sign = v >= 0 ? '+' : '';
+  return `${sign}${(v * 100).toFixed(digits)}%`;
+}
+
+function _pilotFmtTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toISOString().slice(0, 16).replace('T', ' ');
+}
+
+function _pilotSkipReasonLabel(reason) {
+  if (!reason) return '';
+  return PILOT_SKIP_REASON_LABELS[reason] || reason;
+}
+
+function _pilotModeChip(mode) {
+  return `<span class="pilot-mode-badge pilot-mode-${mode}" aria-label="Pilot mode: ${mode}">${mode.toUpperCase()}</span>`;
+}
+
+// Bounded usage bar (exposure/cap, entries/cap) -- ok under 80%, warn
+// 80-100%, over past 100% (shouldn't happen given the engine's own gate,
+// but the UI must not hide an inconsistent state if it does).
+function _pilotBarHTML(value, cap, fmtFn) {
+  if (value == null || cap == null || cap <= 0) {
+    return `<div class="pilot-kpi-note">—</div>`;
+  }
+  const rawPct = (value / cap) * 100;
+  const width = Math.min(100, Math.max(0, rawPct));
+  const cls = rawPct >= 100 ? 'over' : rawPct >= 80 ? 'warn' : 'ok';
+  return `
+    <div class="pilot-bar"><div class="pilot-bar-fill ${cls}" style="width:${width}%"></div></div>
+    <div class="pilot-kpi-note">${fmtFn(value)} / ${fmtFn(cap)}</div>`;
+}
+
+// Today's PnL vs the daily loss limit -- oriented so the DANGER direction
+// (approaching -loss_limit) fills the bar, not raw value/cap.
+function _pilotLossBarHTML(pnlToday, lossLimit) {
+  if (pnlToday == null) {
+    return `<div class="pilot-kpi-note">— / limit ${_pilotFmtUsd(-lossLimit)}</div>`;
+  }
+  const amountLost = Math.max(0, -pnlToday);
+  const rawPct = lossLimit > 0 ? (amountLost / lossLimit) * 100 : 0;
+  const width = Math.min(100, rawPct);
+  const cls = rawPct >= 100 ? 'over' : rawPct >= 80 ? 'warn' : 'ok';
+  return `
+    <div class="pilot-bar"><div class="pilot-bar-fill ${cls}" style="width:${width}%"></div></div>
+    <div class="pilot-kpi-note">${_pilotFmtUsd(pnlToday)} / limit ${_pilotFmtUsd(-lossLimit)}</div>`;
+}
+
+function renderPilotKpiTiles(mode, block) {
+  const isLive = mode === 'live';
+  const roi = block.roi_per_entry;
+
+  let roiValueHTML = '<div class="prob-value">—</div>';
+  let roiNoteHTML = '';
+  if (roi != null) {
+    const cls = roi.value == null ? '' : (roi.value >= 0 ? 'edge-pos' : 'edge-neg');
+    roiValueHTML = `<div class="prob-value ${cls}">${_pilotFmtPct(roi.value)}</div>`;
+    roiNoteHTML = (roi.ci_low != null && roi.ci_high != null)
+      ? `<div class="pilot-kpi-note">95% CI [${_pilotFmtPct(roi.ci_low)}, ${_pilotFmtPct(roi.ci_high)}]</div>`
+      : `<div class="pilot-kpi-note">n=${roi.n} (CI shown from n=30)</div>`;
+  }
+
+  const naFillCopy = '<div class="pilot-kpi-note">N/A — paper fills are simulated at the quoted ask</div>';
+  const fillRateHTML = !isLive
+    ? naFillCopy
+    : (block.fill_rate == null ? '<div class="prob-value">—</div>' : `<div class="prob-value">${_pilotFmtPct(block.fill_rate, 1)}</div>`);
+  const slippageHTML = !isLive
+    ? naFillCopy
+    : (block.mean_slippage_cents == null
+        ? '<div class="prob-value">—</div>'
+        : `<div class="prob-value">${block.mean_slippage_cents >= 0 ? '+' : ''}${block.mean_slippage_cents.toFixed(2)}¢</div>`);
+
+  const pnlCls = block.realized_pnl_usd == null ? '' : (block.realized_pnl_usd >= 0 ? 'edge-pos' : 'edge-neg');
+
+  return `
+    <div class="prob-item pilot-kpi-tile">
+      <div class="prob-label">Realized PnL</div>
+      <div class="prob-value ${pnlCls}">${_pilotFmtUsd(block.realized_pnl_usd)}</div>
+    </div>
+    <div class="prob-item pilot-kpi-tile">
+      <div class="prob-label">ROI / entry</div>
+      ${roiValueHTML}${roiNoteHTML}
+    </div>
+    <div class="prob-item pilot-kpi-tile">
+      <div class="prob-label">Fill rate (live)</div>
+      ${fillRateHTML}
+    </div>
+    <div class="prob-item pilot-kpi-tile">
+      <div class="prob-label">Mean slippage (live)</div>
+      ${slippageHTML}
+    </div>
+    <div class="prob-item pilot-kpi-tile">
+      <div class="prob-label">Open exposure vs cap</div>
+      ${_pilotBarHTML(block.open_exposure_usd, block.open_exposure_cap_usd, _pilotFmtUsd)}
+    </div>
+    <div class="prob-item pilot-kpi-tile">
+      <div class="prob-label">Entries today vs cap</div>
+      ${_pilotBarHTML(block.entries_today, block.entries_today_cap, v => String(v))}
+    </div>
+    <div class="prob-item pilot-kpi-tile">
+      <div class="prob-label">Today's PnL vs loss limit</div>
+      ${_pilotLossBarHTML(block.pnl_today_usd, block.pnl_today_loss_limit_usd)}
+    </div>`;
+}
+
+function renderPilotSummary(data) {
+  document.getElementById('pilot-error-banner').classList.remove('visible');
+
+  const mode = data.mode;
+  const badge = document.getElementById('pilot-mode-badge');
+  badge.className = 'pilot-mode-badge pilot-mode-' + mode;
+  badge.textContent = mode.toUpperCase();
+  badge.setAttribute('aria-label', 'Pilot mode: ' + mode);
+
+  document.getElementById('btn-stop-pilot').style.display = (mode === 'paper' || mode === 'live') ? '' : 'none';
+
+  const killBanner = document.getElementById('pilot-kill-banner');
+  if (data.kill_switch && data.kill_switch.tripped) {
+    killBanner.style.display = 'flex';
+    document.getElementById('pilot-kill-banner-text').textContent =
+      `Kill switch tripped — ${data.kill_switch.reason || 'unknown reason'}. Pilot mode set to OFF.`;
+  } else {
+    killBanner.style.display = 'none';
+  }
+
+  const paperRan = data.paper.has_run;
+  const liveRan = data.live.has_run;
+  const neverRun = !paperRan && !liveRan;
+  document.getElementById('pilot-never-run').style.display = neverRun ? '' : 'none';
+  document.getElementById('pilot-body').style.display = neverRun ? 'none' : '';
+  if (neverRun) {
+    lucide.createIcons();
+    return;
+  }
+
+  // Tiles always reflect the currently active mode; when off, fall back to
+  // whichever mode last ran (preferring live, the more-advanced rollout
+  // stage, if both have history) so the user still sees "how did it do
+  // before I stopped it".
+  const primaryMode = (mode === 'paper' || mode === 'live') ? mode : (liveRan ? 'live' : 'paper');
+  const secondaryMode = primaryMode === 'paper' ? 'live' : 'paper';
+  const primaryBlock = data[primaryMode];
+  const secondaryBlock = data[secondaryMode];
+
+  document.getElementById('pilot-kpi-row').innerHTML = renderPilotKpiTiles(primaryMode, primaryBlock);
+
+  const historyLink = document.getElementById('pilot-history-link');
+  const historySection = document.getElementById('pilot-history-section');
+  if (secondaryBlock.has_run) {
+    historyLink.style.display = '';
+    const toggleBtn = document.getElementById('pilot-history-toggle');
+    toggleBtn.textContent = pilotHistoryOpen ? `← Hide ${secondaryMode} history` : `View ${secondaryMode} history →`;
+    if (pilotHistoryOpen) {
+      historySection.style.display = '';
+      document.getElementById('pilot-history-heading').innerHTML = _pilotModeChip(secondaryMode);
+      document.getElementById('pilot-history-row').innerHTML = renderPilotKpiTiles(secondaryMode, secondaryBlock);
+    } else {
+      historySection.style.display = 'none';
+    }
+  } else {
+    historyLink.style.display = 'none';
+    historySection.style.display = 'none';
+  }
+
+  lucide.createIcons();
+  loadPilotEquity(primaryMode);
+}
+
+function togglePilotHistory() {
+  pilotHistoryOpen = !pilotHistoryOpen;
+  if (_pilotLastSummary) renderPilotSummary(_pilotLastSummary);
+}
+
+async function stopPilot() {
+  const btn = document.getElementById('btn-stop-pilot');
+  const badge = document.getElementById('pilot-mode-badge');
+  const errEl = document.getElementById('pilot-stop-error');
+  const prev = { cls: badge.className, text: badge.textContent, label: badge.getAttribute('aria-label') };
+
+  errEl.textContent = '';
+  btn.disabled = true;
+  // Optimistic apply -- OFF is the safe direction, same convention as the
+  // Config tab's own toggle/enum saves.
+  badge.className = 'pilot-mode-badge pilot-mode-off';
+  badge.textContent = 'OFF';
+  badge.setAttribute('aria-label', 'Pilot mode: off');
+
+  const result = await _patchConfig('FAV_PILOT_MODE', 'off');
+  btn.disabled = false;
+
+  if (!result) {
+    badge.className = prev.cls;
+    badge.textContent = prev.text;
+    badge.setAttribute('aria-label', prev.label);
+    // Note: _patchConfig() already wrote the precise backend detail into
+    // the Config tab's own #cfgerr-FAV_PILOT_MODE element (if that tab has
+    // been rendered) -- deliberately NOT read from here, since reusing
+    // that same id for a second display location risks the Config tab's
+    // real per-key error element (created once that tab lazy-renders)
+    // silently shadowing or being shadowed by this one. Generic copy here.
+    errEl.textContent = 'Could not stop the pilot — try again, or set FAV_PILOT_MODE to off in the Config tab.';
+    return;
+  }
+  btn.style.display = 'none';
+  fetchPilotSummary();
+}
+
+function _expandPilotConfigGroup(attempt = 0) {
+  const group = document.getElementById('cfggroup-pilot');
+  if (group) {
+    group.classList.remove('collapsed');
+    group.scrollIntoView(_scrollOpts({ behavior: 'smooth', block: 'start' }));
+    return;
+  }
+  // Config tab lazy-loads its groups on first activation -- on the very
+  // first click from Pilot, the DOM may not exist yet. Poll briefly.
+  if (attempt < 20) setTimeout(() => _expandPilotConfigGroup(attempt + 1), 100);
+}
+
+function gotoPilotConfig(event) {
+  event.preventDefault();
+  document.getElementById('tab-btn-config').click();
+  _expandPilotConfigGroup();
+}
+
+function _pilotMarketLabel(row) {
+  const lo = row.bracket_low != null ? row.bracket_low : '?';
+  const hi = row.bracket_high != null ? row.bracket_high : '?';
+  return `${row.market_date} ${lo}–${hi}`;
+}
+
+function _pilotDecisionsRow(row) {
+  const decisionPill = row.decision === 'entered'
+    ? '<span class="pilot-decision-entered">entered</span>'
+    : '<span class="pilot-decision-skipped">skipped</span>';
+  const reason = row.decision === 'skipped' ? _pilotSkipReasonLabel(row.skip_reason) : '';
+  const fill = (row.decision === 'entered' && row.avg_fill_price_cents != null)
+    ? `${row.avg_fill_price_cents}¢` : '—';
+
+  let slippage;
+  if (row.decision === 'skipped') {
+    slippage = '—';
+  } else if (row.mode === 'paper') {
+    slippage = 'N/A (paper)';
+  } else if (row.slippage_cents != null) {
+    slippage = `${row.slippage_cents >= 0 ? '+' : ''}${row.slippage_cents}¢`;
+  } else {
+    slippage = '—';
+  }
+
+  const statusLabel = row.status || '—';
+  const statusAria = row.status ? `Status: ${row.status}${row.status === 'paper' ? ' fill' : ''}` : 'Status: none';
+
+  return `<tr>
+    <td>${_pilotFmtTime(row.decided_at)}</td>
+    <td>${row.station} ${_pilotModeChip(row.mode)}</td>
+    <td>${_pilotMarketLabel(row)}</td>
+    <td>${row.side}</td>
+    <td>${row.quoted_ask_cents}¢</td>
+    <td>${decisionPill}</td>
+    <td class="pilot-reason-td">${reason}</td>
+    <td>${fill}</td>
+    <td>${slippage}</td>
+    <td aria-label="${statusAria}">${statusLabel}</td>
+  </tr>`;
+}
+
+function renderPilotDecisionsTable(rows) {
+  const body = document.getElementById('pilot-decisions-body');
+  if (!rows.length) {
+    const everRan = _pilotLastSummary && (_pilotLastSummary.paper.has_run || _pilotLastSummary.live.has_run);
+    body.innerHTML = `<tr><td colspan="10"><div class="empty"><i data-lucide="inbox"></i><h3>${everRan ? 'No pilot decisions yet' : 'Pilot has never run'}</h3></div></td></tr>`;
+    lucide.createIcons();
+    return;
+  }
+  body.innerHTML = rows.map(_pilotDecisionsRow).join('');
+}
+
+async function fetchPilotDecisions() {
+  try {
+    const r = await fetch('/api/pilot/decisions?limit=50');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    renderPilotDecisionsTable(await r.json());
+  } catch (e) {
+    document.getElementById('pilot-decisions-body').innerHTML =
+      `<tr><td colspan="10" class="pilot-table-error">Error: ${e.message}</td></tr>`;
+  }
+}
+
+function _pilotOpenRow(row) {
+  return `<tr>
+    <td>${row.station} ${_pilotModeChip(row.mode)}</td>
+    <td>${_pilotMarketLabel(row)}</td>
+    <td>${row.side}</td>
+    <td>${row.quoted_ask_cents}¢</td>
+    <td>${_pilotFmtUsd(row.stake_usd)}</td>
+    <td>${_pilotFmtTime(row.decided_at)}</td>
+    <td>${row.status || '—'}</td>
+  </tr>`;
+}
+
+function renderPilotOpenTable(rows) {
+  const body = document.getElementById('pilot-open-body');
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="7"><div class="empty"><i data-lucide="inbox"></i><h3>No open pilot positions</h3><p>Entries will appear here once the pilot places one.</p></div></td></tr>';
+    lucide.createIcons();
+    return;
+  }
+  body.innerHTML = rows.map(_pilotOpenRow).join('');
+}
+
+async function fetchPilotOpenPositions() {
+  try {
+    const r = await fetch('/api/pilot/decisions?decision=entered&settled=false&limit=100');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    renderPilotOpenTable(await r.json());
+  } catch (e) {
+    document.getElementById('pilot-open-body').innerHTML =
+      `<tr><td colspan="7" class="pilot-table-error">Error: ${e.message}</td></tr>`;
+  }
+}
+
+function _pilotSettledRow(row) {
+  const resolved = row.resolved_yes == null ? '—' : (row.resolved_yes ? 'YES' : 'NO');
+  const wonLost = row.won == null
+    ? '—'
+    : (row.won
+        ? '<span class="result-badge result-won">Won</span>'
+        : '<span class="result-badge result-lost">Lost</span>');
+  const pnlCls = row.pnl_usd == null ? '' : (row.pnl_usd >= 0 ? 'edge-pos' : 'edge-neg');
+  return `<tr>
+    <td>${row.station} ${_pilotModeChip(row.mode)}</td>
+    <td>${_pilotMarketLabel(row)}</td>
+    <td>${row.side}</td>
+    <td>${row.avg_fill_price_cents != null ? row.avg_fill_price_cents + '¢' : '—'}</td>
+    <td>${resolved}</td>
+    <td>${wonLost}</td>
+    <td class="${pnlCls}">${_pilotFmtUsd(row.pnl_usd)}</td>
+    <td>${row.fee_usd != null ? _pilotFmtUsd(-row.fee_usd) : '—'}</td>
+    <td>${_pilotFmtTime(row.settled_at)}</td>
+  </tr>`;
+}
+
+function renderPilotSettledTable(rows) {
+  const body = document.getElementById('pilot-settled-body');
+  if (!rows.length) {
+    body.innerHTML = '<tr><td colspan="9"><div class="empty"><i data-lucide="inbox"></i><h3>No settled pilot trades yet</h3></div></td></tr>';
+    lucide.createIcons();
+    return;
+  }
+  body.innerHTML = rows.map(_pilotSettledRow).join('');
+}
+
+async function fetchPilotSettled() {
+  try {
+    const r = await fetch('/api/pilot/decisions?decision=entered&settled=true&limit=100');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    renderPilotSettledTable(await r.json());
+  } catch (e) {
+    document.getElementById('pilot-settled-body').innerHTML =
+      `<tr><td colspan="9" class="pilot-table-error">Error: ${e.message}</td></tr>`;
+  }
+}
+
+async function loadPilotEquity(mode) {
+  const wrap = document.getElementById('pilot-chart-wrap');
+  wrap.innerHTML = '<div class="chart-empty">Loading…</div>';
+
+  let data;
+  try {
+    const r = await fetch('/api/pilot/equity?mode=' + encodeURIComponent(mode));
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    data = await r.json();
+  } catch (e) {
+    wrap.innerHTML = `<div class="chart-empty">Error: ${e.message}</div>`;
+    return;
+  }
+
+  const pilotSeries = data.series.pilot;
+  const benchSeries = data.series.h4_benchmark;
+
+  if (!pilotSeries.length) {
+    const block = _pilotLastSummary ? _pilotLastSummary[mode] : null;
+    wrap.innerHTML = (block && block.has_run)
+      ? '<div class="chart-empty">No settled pilot trades yet — the chart will populate once entries resolve.</div>'
+      : `<div class="chart-empty">No pilot entries yet in ${mode} mode.</div>`;
+    return;
+  }
+
+  try {
+    await _ensureChartJs();
+  } catch (e) {
+    wrap.innerHTML = `<div class="chart-empty">Error: ${e.message}</div>`;
+    return;
+  }
+
+  wrap.innerHTML = '<canvas id="pilot-equity-canvas"></canvas>';
+  const canvas = document.getElementById('pilot-equity-canvas');
+  const cs = getComputedStyle(document.documentElement);
+  const clr = k => cs.getPropertyValue(k).trim();
+  const pilotColor = mode === 'live' ? clr('--yes') : clr('--warn');
+
+  const allDates = Array.from(new Set([...pilotSeries.map(p => p.date), ...benchSeries.map(b => b.date)])).sort();
+  const pilotMap = Object.fromEntries(pilotSeries.map(p => [p.date, p.cumulative_pnl_usd]));
+  const benchMap = Object.fromEntries(benchSeries.map(b => [b.date, b.cumulative_pnl_usd]));
+
+  if (_pilotChart) {
+    _pilotChart.destroy();
+    _pilotChart = null;
+  }
+  _pilotChart = new Chart(canvas, {
+    type: 'line',
+    data: {
+      labels: allDates,
+      datasets: [
+        {
+          label: `Pilot (${mode})`,
+          data: allDates.map(d => (d in pilotMap ? pilotMap[d] : null)),
+          borderColor: pilotColor,
+          backgroundColor: 'transparent',
+          borderWidth: 2,
+          pointRadius: 0,
+          tension: 0.2,
+          spanGaps: true,
+          fill: false,
+        },
+        {
+          label: 'H4 benchmark',
+          data: allDates.map(d => (d in benchMap ? benchMap[d] : null)),
+          borderColor: clr('--muted'),
+          backgroundColor: 'transparent',
+          borderWidth: 2,
+          borderDash: [4, 4],
+          pointRadius: 0,
+          tension: 0.2,
+          spanGaps: true,
+          fill: false,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: {
+          labels: { color: clr('--text'), boxWidth: 10, padding: 12, font: { size: 10, family: "'JetBrains Mono', monospace" } },
+        },
+        tooltip: {
+          callbacks: {
+            label: ctx => ctx.dataset.label + ': ' + (ctx.parsed.y != null ? _pilotFmtUsd(ctx.parsed.y) : '—'),
+          },
+        },
+      },
+      scales: {
+        x: { ticks: { color: clr('--muted'), maxTicksLimit: 8, font: { size: 10 } }, grid: { color: clr('--border') + '55' } },
+        y: { ticks: { color: clr('--muted'), font: { size: 10 }, callback: v => _pilotFmtUsd(v) }, grid: { color: clr('--border') + '55' } },
+      },
+    },
+  });
+}
+
+async function fetchPilotSummary() {
+  const banner = document.getElementById('pilot-error-banner');
+  try {
+    const r = await fetch('/api/pilot/summary');
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const data = await r.json();
+    _pilotLastSummary = data;
+    banner.classList.remove('visible');
+    renderPilotSummary(data);
+  } catch (e) {
+    banner.classList.add('visible');
+    document.getElementById('pilot-error-text').textContent = `Fetch failed (${e.message}) — retrying`;
+    console.error('Pilot summary fetch failed:', e);
+  }
+}
+
+function loadPilotTab() {
+  fetchPilotSummary();
+  fetchPilotDecisions();
+  fetchPilotOpenPositions();
+  fetchPilotSettled();
+}
+
+/* ─────────────────────────────────────────
    EDGE TAB — bot's-eye per-bracket decision view (issue #758)
    Design spec: docs/design/edge-tab-bracket-decisions.md
    Data: GET /api/analysis/{station}?next_day=<bool> (issue #757), serving
@@ -3682,6 +4394,11 @@ function switchTab(tab) {
     promotionIntervalId = null;
   }
 
+  // Stop Pilot polling when leaving Pilot tab
+  if (currentTab === 'pilot' && tab !== 'pilot') {
+    clearInterval(pilotIntervalId);
+    pilotIntervalId = null;
+  }
 
   currentTab = tab;
 
@@ -3733,6 +4450,18 @@ function switchTab(tab) {
     }
     if (!promotionIntervalId) {
       promotionIntervalId = setInterval(fetchPromotionBar, 300_000);
+    }
+  }
+
+  // Lazy-load Pilot tab on first activation; poll every 30s (same cadence
+  // as Portfolio -- this is the other real-money-relevant tab).
+  if (tab === 'pilot') {
+    if (!pilotLoaded) {
+      pilotLoaded = true;
+      loadPilotTab();
+    }
+    if (!pilotIntervalId) {
+      pilotIntervalId = setInterval(loadPilotTab, 30_000);
     }
   }
 
