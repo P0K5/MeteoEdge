@@ -41,7 +41,7 @@ from src.logging_config import setup_logging
 from src.monitoring.alerts import AlertManager
 from src.risk.manager import RiskManager
 from src.strategy.scanner import scan_markets, is_highest_temp_market, is_lowest_temp_market
-from src.strategy.favourite_pilot import run_favourite_pilot
+from src.strategy.favourite_pilot import maybe_settle_pilot_orders_hourly, run_favourite_pilot
 from src.weather.builder import (
     _build_weather, _station_in_active_window, build_weather_for_pricing,
     build_weather_low_for_scanning, persist_metar_for_climb_stations,
@@ -713,6 +713,17 @@ def poll_once(
             run_favourite_pilot(snapshots, db, poll_ts=ts, live_trader=live_trader)
         except Exception:
             log.warning("[run] favourite pilot failed", exc_info=True)
+
+        # Hourly pilot settle (issue #1567): the daily settle job
+        # (src.scripts.settle, ~12:00 UTC) alone leaves a resolved position
+        # open for up to ~23h, locking up FAV_PILOT_MAX_OPEN_EXPOSURE_USD
+        # longer than necessary. maybe_settle_pilot_orders_hourly() guards
+        # itself to at most once per hour and never raises -- this try/except
+        # is a second, belt-and-suspenders guard, same pattern as above.
+        try:
+            maybe_settle_pilot_orders_hourly(db)
+        except Exception:
+            log.warning("[run] hourly favourite pilot settle failed", exc_info=True)
 
     # scan_decisions (issue #756): one entry per evaluated high-side bracket,
     # keyed by ticker, seeded from the scanner's per-bracket gate_verdict.

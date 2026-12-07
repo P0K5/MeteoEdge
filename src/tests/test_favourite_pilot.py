@@ -11,6 +11,12 @@ Covers the acceptance criteria verbatim:
 - live mode with a mocked LiveTrader: safety checks, fill recording
   (filled/partial/unfilled/rejected/error), the daily-loss kill switch.
 - settle_pilot_orders: win / loss / still-unresolved / idempotent.
+- maybe_settle_pilot_orders_hourly / direct Gamma outcome fetch (issue
+  #1567): at-most-once-per-hour guard with a patched clock; strict
+  resolution (list and JSON-string outcomePrices forms); a closed-but-
+  fractional market stays unsettled; an HTTP error skips without raising
+  or touching rows; batching splits more than 40 ids into multiple
+  requests.
 
 Live-mode order-placement/fill/kill-switch tests live in
 test_favourite_pilot_live.py (issue #1554) -- this file keeps #1553's
@@ -27,7 +33,13 @@ from src.config import seed_config
 from src.data.db import Database
 from src.scripts.favourite_rule_eval import fee_fraction, select_first_qualifying_entries
 import src.strategy.favourite_pilot as favourite_pilot
-from src.strategy.favourite_pilot import run_favourite_pilot, settle_pilot_orders
+from src.strategy.favourite_pilot import (
+    _fetch_gamma_outcomes_batch,
+    _parse_strict_gamma_outcome,
+    maybe_settle_pilot_orders_hourly,
+    run_favourite_pilot,
+    settle_pilot_orders,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +501,208 @@ class TestSettlePilotOrders:
             summary = settle_pilot_orders(db)
         assert summary == {"settled": 0, "pending": 0}
         mock_load.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Hourly settle + direct Gamma outcome fetch (issue #1567)
+# ---------------------------------------------------------------------------
+
+def _insert_entered_order(db, ticker, side="YES", ask_cents=85, stake_usd=5.0, market_date="2026-12-04"):
+    """Standalone counterpart of TestSettlePilotOrders._insert_entered, for
+    the hourly-settle/Gamma-fetch test classes below."""
+    p = ask_cents / 100.0
+    contracts = stake_usd / p
+    fee_usd = contracts * fee_fraction(p)
+    db.insert_fav_pilot_order(
+        decided_at="2026-12-04T12:00:00+00:00",
+        station="KORD",
+        ticker=ticker,
+        market_date=market_date,
+        side=side,
+        quoted_ask_cents=ask_cents,
+        mode="paper",
+        decision="entered",
+        stake_usd=stake_usd,
+        requested_contracts=contracts,
+        status="paper",
+        filled_contracts=contracts,
+        avg_fill_price_cents=ask_cents,
+        fee_usd=fee_usd,
+    )
+    return contracts, fee_usd
+
+
+def _mock_gamma_response(markets):
+    resp = MagicMock()
+    resp.raise_for_status.return_value = None
+    resp.json.return_value = markets
+    return resp
+
+
+class TestParseStrictGammaOutcome:
+    def test_list_form_yes(self):
+        assert _parse_strict_gamma_outcome(["1", "0"]) is True
+
+    def test_list_form_no(self):
+        assert _parse_strict_gamma_outcome(["0", "1"]) is False
+
+    def test_string_form_yes(self):
+        # Required test (PM amendment, point 8): outcomePrices arrives from
+        # Gamma as a JSON-encoded STRING, not a list.
+        assert _parse_strict_gamma_outcome('["1", "0"]') is True
+
+    def test_string_form_no(self):
+        assert _parse_strict_gamma_outcome('["0", "1"]') is False
+
+    def test_fractional_prices_are_unresolved(self):
+        assert _parse_strict_gamma_outcome(["0.97", "0.03"]) is None
+
+    def test_missing_field_is_unresolved(self):
+        assert _parse_strict_gamma_outcome(None) is None
+
+    def test_malformed_string_is_unresolved(self):
+        assert _parse_strict_gamma_outcome("not json") is None
+
+    def test_wrong_length_is_unresolved(self):
+        assert _parse_strict_gamma_outcome(["1"]) is None
+
+
+class TestFetchGammaOutcomesBatch:
+    def test_final_yes_list_form_settles_as_yes(self):
+        markets = [{"conditionId": "TICK-A", "closed": True, "outcomePrices": ["1", "0"]}]
+        with patch("src.strategy.favourite_pilot.fetch", return_value=_mock_gamma_response(markets)):
+            out = _fetch_gamma_outcomes_batch({"TICK-A"})
+        assert out == {"TICK-A": True}
+
+    def test_final_no_settles_as_no(self):
+        markets = [{"conditionId": "TICK-B", "closed": True, "outcomePrices": ["0", "1"]}]
+        with patch("src.strategy.favourite_pilot.fetch", return_value=_mock_gamma_response(markets)):
+            out = _fetch_gamma_outcomes_batch({"TICK-B"})
+        assert out == {"TICK-B": False}
+
+    def test_string_outcome_prices_settles_as_yes(self):
+        # Required test (PM amendment, point 8): outcomePrices as the
+        # literal JSON string '["1", "0"]', not a list.
+        markets = [{"conditionId": "TICK-STR", "closed": True, "outcomePrices": '["1", "0"]'}]
+        with patch("src.strategy.favourite_pilot.fetch", return_value=_mock_gamma_response(markets)):
+            out = _fetch_gamma_outcomes_batch({"TICK-STR"})
+        assert out == {"TICK-STR": True}
+
+    def test_closed_market_with_fractional_prices_stays_unsettled(self):
+        markets = [{"conditionId": "TICK-C", "closed": True, "outcomePrices": ["0.62", "0.38"]}]
+        with patch("src.strategy.favourite_pilot.fetch", return_value=_mock_gamma_response(markets)):
+            out = _fetch_gamma_outcomes_batch({"TICK-C"})
+        assert out == {}
+
+    def test_market_present_but_not_closed_stays_unsettled(self):
+        markets = [{"conditionId": "TICK-D", "closed": False, "outcomePrices": ["1", "0"]}]
+        with patch("src.strategy.favourite_pilot.fetch", return_value=_mock_gamma_response(markets)):
+            out = _fetch_gamma_outcomes_batch({"TICK-D"})
+        assert out == {}
+
+    def test_http_error_skips_without_raising(self):
+        with patch("src.strategy.favourite_pilot.fetch", side_effect=RuntimeError("network down")):
+            out = _fetch_gamma_outcomes_batch({"TICK-E"})  # must not raise
+        assert out == {}
+
+    def test_batching_splits_more_than_40_ids_into_multiple_requests(self):
+        tickers = {f"TICK-{i}" for i in range(45)}
+        with patch(
+            "src.strategy.favourite_pilot.fetch", return_value=_mock_gamma_response([]),
+        ) as mock_fetch:
+            _fetch_gamma_outcomes_batch(tickers)
+        assert mock_fetch.call_count == 2
+        first_url = mock_fetch.call_args_list[0].args[0]
+        second_url = mock_fetch.call_args_list[1].args[0]
+        assert first_url.count("condition_ids=") == 40
+        assert second_url.count("condition_ids=") == 5
+
+
+class TestSettlePilotOrdersFetchGammaLive:
+    def test_gamma_resolves_and_load_outcomes_fills_the_rest(self):
+        db = _db()
+        _insert_entered_order(db, "TICK-GAMMA", "YES", ask_cents=85)
+        _insert_entered_order(db, "TICK-DB", "YES", ask_cents=85)
+
+        markets = [{"conditionId": "TICK-GAMMA", "closed": True, "outcomePrices": ["1", "0"]}]
+        with (
+            patch("src.strategy.favourite_pilot.fetch", return_value=_mock_gamma_response(markets)),
+            patch(
+                "src.strategy.favourite_pilot.load_outcomes",
+                return_value={"TICK-DB": False},
+            ) as mock_load,
+        ):
+            summary = settle_pilot_orders(db, fetch_gamma_live=True)
+
+        assert summary == {"settled": 2, "pending": 0}
+        # load_outcomes is only consulted for the ticker Gamma did NOT settle.
+        mock_load.assert_called_once()
+        (missing_arg,), _ = mock_load.call_args
+        assert missing_arg == {"TICK-DB"}
+
+    def test_default_never_calls_gamma(self):
+        """fetch_gamma_live defaults to False -- the daily settle job's
+        behaviour (and network footprint) is unchanged."""
+        db = _db()
+        _insert_entered_order(db, "TICK-WIN", "YES", ask_cents=85)
+        with (
+            patch("src.strategy.favourite_pilot.fetch") as mock_fetch,
+            patch("src.strategy.favourite_pilot.load_outcomes", return_value={"TICK-WIN": True}),
+        ):
+            settle_pilot_orders(db)
+        mock_fetch.assert_not_called()
+
+
+class TestMaybeSettlePilotOrdersHourly:
+    def test_at_most_one_settle_run_per_hour(self):
+        db = _db()
+        clock = iter([0.0, 1800.0, 3599.9, 5000.0, 5500.0])
+
+        def fake_now():
+            return next(clock)
+
+        with patch(
+            "src.strategy.favourite_pilot.settle_pilot_orders",
+            return_value={"settled": 0, "pending": 0},
+        ) as mock_settle:
+            maybe_settle_pilot_orders_hourly(db, now_fn=fake_now)  # t=0 -> first run, no prior guard
+            maybe_settle_pilot_orders_hourly(db, now_fn=fake_now)  # t=1800 -> within the hour, guarded
+            maybe_settle_pilot_orders_hourly(db, now_fn=fake_now)  # t=3599.9 -> still within the hour, guarded
+            maybe_settle_pilot_orders_hourly(db, now_fn=fake_now)  # t=5000 -> >1h since the first run, runs again
+            maybe_settle_pilot_orders_hourly(db, now_fn=fake_now)  # t=5500 -> within the hour since t=5000, guarded
+
+        assert mock_settle.call_count == 2
+
+    def test_calls_settle_pilot_orders_with_fetch_gamma_live_true(self):
+        db = _db()
+        with patch(
+            "src.strategy.favourite_pilot.settle_pilot_orders",
+            return_value={"settled": 1, "pending": 0},
+        ) as mock_settle:
+            result = maybe_settle_pilot_orders_hourly(db, now_fn=lambda: 0.0)
+        assert result == {"settled": 1, "pending": 0}
+        _, kwargs = mock_settle.call_args
+        assert kwargs["fetch_gamma_live"] is True
+
+    def test_no_db_is_a_noop(self):
+        assert maybe_settle_pilot_orders_hourly(None, now_fn=lambda: 0.0) is None
+
+    def test_never_raises_when_settle_pilot_orders_fails(self):
+        db = _db()
+        with patch(
+            "src.strategy.favourite_pilot.settle_pilot_orders",
+            side_effect=RuntimeError("boom"),
+        ):
+            result = maybe_settle_pilot_orders_hourly(db, now_fn=lambda: 123456.0)
+        assert result is None
+
+    @pytest.fixture(autouse=True)
+    def _reset_guard_state(self):
+        """The guard is a module-level timestamp -- reset it around every
+        test in this class so test order never matters."""
+        favourite_pilot._last_hourly_settle_monotonic = None
+        yield
+        favourite_pilot._last_hourly_settle_monotonic = None
 
 
 # ---------------------------------------------------------------------------

@@ -75,19 +75,49 @@ every unsettled ``entered`` row via
 falling back to the Gamma cache) and fills in ``resolved_yes``, ``won``,
 ``pnl_usd``, ``settled_at``. Idempotent: only rows with ``settled_at IS
 NULL`` are ever touched.
+
+**Hourly settlement (issue #1567).** The daily settle job alone leaves a
+position open for up to ~23h after Polymarket has already resolved it
+(resolutions reach ``market_resolutions``/the Gamma cache only once a day),
+which locks up ``FAV_PILOT_MAX_OPEN_EXPOSURE_USD`` and directly costs
+trades. ``maybe_settle_pilot_orders_hourly(db)`` is called from the bot poll
+loop (``src.scripts.run.poll_once``) and settles at most once per
+``HOURLY_SETTLE_INTERVAL_SECONDS`` via a module-level monotonic-time guard;
+``src.scripts.resolve_bracket_outcomes.main`` also calls
+``settle_pilot_orders(db, fetch_gamma_live=True)`` once per run, right after
+it resolves its own outcomes. Both hourly paths pass
+``fetch_gamma_live=True``, which fetches outcomes directly from the Gamma
+API (batched ``condition_ids``, ``closed=true``) for the open pilot tickers
+only, before falling back to ``load_outcomes`` for anything Gamma didn't
+resolve -- this is what actually closes the "resolution lands once a day"
+gap rather than just removing the 12:00-vs-13:00 skew. A market only
+counts as resolved here when ``closed`` is true AND ``outcomePrices`` is
+exactly ``["1", "0"]`` or ``["0", "1"]`` -- never a provisional/fractional
+price. Both hooks are isolated: a failure never raises into the poll loop
+or the resolve-outcomes job, and neither changes settle math, caps, or the
+live/paper decision logic.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import statistics
+import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
 from pathlib import Path
 
-from src.config import CONFIG_DEFAULTS, SNAPSHOTS_JSONL, get_live_config
+from src.config import (
+    CONFIG_DEFAULTS,
+    HTTP_TIMEOUT_SECONDS,
+    POLYMARKET_GAMMA_API,
+    SNAPSHOTS_JSONL,
+    get_live_config,
+)
 from src.data.polymarket import get_orderbook
+from src.http_client import fetch
 from src.scripts.favourite_rule_eval import (
     DEFAULT_DB_PATH,
     DEFAULT_FEE_RATE,
@@ -639,10 +669,122 @@ def _run_favourite_pilot(
         decided_tickers.add(ticker)
 
 
+#: Batch size for the direct Gamma outcome fetch below (issue #1567, PM
+#: amendment 5) -- same conservative ~40-id-per-request pattern as
+#: ``src.scripts.backfill_trade_market_date``'s ``GAMMA_BATCH_SIZE``.
+FAV_PILOT_GAMMA_BATCH_SIZE = 40
+
+#: Minimum interval between hourly-guarded settle runs from the poll loop
+#: (issue #1567). A module-level monotonic timestamp, not a bot_config key,
+#: so this needs no DB write/read of its own and resets cleanly (settles
+#: once immediately) across a process restart.
+HOURLY_SETTLE_INTERVAL_SECONDS = 3600
+
+#: Guard state for ``maybe_settle_pilot_orders_hourly`` -- ``None`` until
+#: the first hourly settle call in this process.
+_last_hourly_settle_monotonic: "float | None" = None
+
+
+def _parse_strict_gamma_outcome(raw_outcome_prices) -> "bool | None":
+    """Classify a Gamma ``outcomePrices`` value as resolved YES (``True``),
+    resolved NO (``False``), or not-yet-final (``None``).
+
+    Issue #1567 (PM amendment, after rejecting PR #1568's threshold-based
+    reuse of ``src.data.polymarket._classify_resolution``): this is
+    intentionally STRICTER than that 95c/5c-threshold classifier -- a
+    market only counts as resolved here when the prices are *exactly*
+    ``["1", "0"]`` (YES won) or ``["0", "1"]`` (NO won). Anything else --
+    fractional prices, a missing/malformed field, more or fewer than two
+    entries -- is treated as unresolved, never guessed.
+
+    ``outcomePrices`` arrives from the Gamma API as a JSON-encoded
+    *string* (e.g. ``'["1", "0"]'``), not a list -- ``json.loads`` it when
+    it's a ``str``; accept it as-is if it is already a list (defends
+    against a future API change or a test fixture passing a list
+    directly).
+    """
+    if raw_outcome_prices is None:
+        return None
+    if isinstance(raw_outcome_prices, str):
+        try:
+            prices = json.loads(raw_outcome_prices)
+        except (ValueError, TypeError):
+            return None
+    else:
+        prices = raw_outcome_prices
+    if not isinstance(prices, (list, tuple)) or len(prices) != 2:
+        return None
+    try:
+        yes_price, no_price = float(prices[0]), float(prices[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if yes_price == 1.0 and no_price == 0.0:
+        return True
+    if yes_price == 0.0 and no_price == 1.0:
+        return False
+    return None
+
+
+def _fetch_gamma_outcomes_batch(
+    tickers: "set[str]",
+    batch_size: int = FAV_PILOT_GAMMA_BATCH_SIZE,
+    timeout: float = HTTP_TIMEOUT_SECONDS,
+) -> "dict[str, bool]":
+    """Resolve *tickers* (0x condition IDs) directly against the Gamma API,
+    strictly (see ``_parse_strict_gamma_outcome``), batched at *batch_size*
+    repeated ``condition_ids=`` query keys per request (never comma-joined
+    -- see ``src.data.polymarket._fetch_resolution_batch_once``).
+
+    Returns only the tickers that resolved decisively this call -- a
+    ticker absent from the response, not ``closed``, or with a
+    non-final/unparseable ``outcomePrices`` is simply omitted (never
+    mapped to ``None``), so callers can treat "absent from this dict" and
+    "fall back to ``load_outcomes``" as the same thing.
+
+    On any HTTP or parse error for a batch, that batch is logged and
+    skipped -- never raised, and never partially trusted (a failed batch
+    contributes nothing to the result, leaving every one of its tickers
+    to the ``load_outcomes`` fallback).
+    """
+    out: "dict[str, bool]" = {}
+    unique = list(dict.fromkeys(tickers))
+    for i in range(0, len(unique), batch_size):
+        chunk = unique[i:i + batch_size]
+        query = "&".join(f"condition_ids={cid}" for cid in chunk)
+        url = f"{POLYMARKET_GAMMA_API}/markets?{query}&closed=true"
+        try:
+            r = fetch(url, timeout=timeout)
+            r.raise_for_status()
+            markets = r.json()
+        except Exception as exc:
+            log.warning(
+                "[favourite_pilot] hourly Gamma outcome fetch failed for batch of %d "
+                "ticker(s): %s -- falling back to load_outcomes for this batch",
+                len(chunk), exc,
+            )
+            continue
+        if not isinstance(markets, list):
+            continue
+        by_condition_id = {}
+        for market in markets:
+            cid = market.get("conditionId") or market.get("condition_id")
+            if cid:
+                by_condition_id[str(cid).lower()] = market
+        for cid in chunk:
+            market = by_condition_id.get(str(cid).lower())
+            if market is None or not market.get("closed"):
+                continue
+            resolved_yes = _parse_strict_gamma_outcome(market.get("outcomePrices"))
+            if resolved_yes is not None:
+                out[cid] = resolved_yes
+    return out
+
+
 def settle_pilot_orders(
     db,
     db_path=DEFAULT_DB_PATH,
     gamma_cache_path=DEFAULT_GAMMA_CACHE_PATH,
+    fetch_gamma_live: bool = False,
 ) -> dict:
     """Resolve outcomes for every unsettled ``entered`` pilot row.
 
@@ -666,6 +808,18 @@ def settle_pilot_orders(
     (``quoted_ask_cents + FAV_PILOT_MAX_SLIPPAGE_CENTS``) used by
     ``fav_pilot_open_exposure_usd``. Pricing a real fill at $0 would hide
     a real loss from the daily-loss kill switch (and overstate a win).
+
+    Amended 2026-12-07 (issue #1567): ``fetch_gamma_live=True`` (used by
+    the hourly poll-loop guard and the resolve-outcomes job, never by the
+    unmodified daily settle job -- default stays ``False``, zero behaviour
+    change there) fetches outcomes directly from Gamma for the open pilot
+    tickers in *this call* (``_fetch_gamma_outcomes_batch``, strict
+    resolution only) before falling back to the existing ``load_outcomes``
+    (DB ``market_resolutions``, then the Gamma cache file) for any ticker
+    Gamma didn't resolve this call. This is what actually closes the
+    "resolution only reaches market_resolutions/the cache once a day" gap,
+    rather than just the 12:00-vs-13:00 skew between the two existing
+    daily jobs.
     """
     if db is None:
         return {"settled": 0, "pending": 0}
@@ -680,7 +834,16 @@ def settle_pilot_orders(
     )
 
     tickers = {row["ticker"] for row in rows}
-    outcomes = load_outcomes(tickers, db_path=db_path, gamma_cache_path=gamma_cache_path)
+    outcomes: "dict[str, bool]" = {}
+    if fetch_gamma_live:
+        try:
+            outcomes = _fetch_gamma_outcomes_batch(tickers)
+        except Exception:
+            log.warning("[favourite_pilot] direct Gamma outcome fetch failed", exc_info=True)
+            outcomes = {}
+    missing = tickers - outcomes.keys()
+    if missing:
+        outcomes.update(load_outcomes(missing, db_path=db_path, gamma_cache_path=gamma_cache_path))
 
     settled_now = 0
     now = datetime.now(timezone.utc).isoformat()
@@ -733,6 +896,55 @@ def settle_pilot_orders(
         log.exception("[favourite_pilot] kill-switch check after settle failed")
 
     return {"settled": settled_now, "pending": pending}
+
+
+def maybe_settle_pilot_orders_hourly(
+    db,
+    db_path=DEFAULT_DB_PATH,
+    gamma_cache_path=DEFAULT_GAMMA_CACHE_PATH,
+    now_fn=time.monotonic,
+    interval_seconds: float = HOURLY_SETTLE_INTERVAL_SECONDS,
+) -> "dict | None":
+    """Call ``settle_pilot_orders(db, fetch_gamma_live=True)`` at most once
+    per *interval_seconds* (issue #1567).
+
+    Called from the bot poll loop (``src.scripts.run.poll_once``), in
+    addition to -- never instead of -- the existing daily settle job: the
+    daily job is unchanged, this just closes most of the up-to-~23h gap
+    between a market resolving and the pilot noticing, which otherwise
+    locks up ``FAV_PILOT_MAX_OPEN_EXPOSURE_USD`` for a day longer than
+    necessary.
+
+    Guarded by a module-level monotonic timestamp, not a bot_config key --
+    simplest option that satisfies "at most once per hour" for a guard
+    that only needs to survive within one running process; a fresh
+    process (restart/deploy) settles once immediately, then falls back to
+    the hourly cadence. ``now_fn`` is injectable so tests can drive the
+    guard with a fake clock instead of sleeping for real.
+
+    Isolated like every other hook in this module: returns ``None``
+    (never raises) on a closed/missing db or inside the guard window, and
+    logs-and-swallows any exception from the settle run itself.
+    """
+    global _last_hourly_settle_monotonic
+    if db is None:
+        return None
+
+    now = now_fn()
+    if (
+        _last_hourly_settle_monotonic is not None
+        and now - _last_hourly_settle_monotonic < interval_seconds
+    ):
+        return None
+    _last_hourly_settle_monotonic = now
+
+    try:
+        return settle_pilot_orders(
+            db, db_path=db_path, gamma_cache_path=gamma_cache_path, fetch_gamma_live=True,
+        )
+    except Exception:
+        log.exception("[favourite_pilot] hourly settle failed")
+        return None
 
 
 # ---------------------------------------------------------------------------

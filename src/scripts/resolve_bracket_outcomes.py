@@ -93,7 +93,9 @@ by joining to ``trades`` on ``ticker`` and reusing ``settle.resolve_trade_date()
 A row whose ticker has no matching ``trades`` row (so no trustworthy date)
 is skipped, not guessed.
 
-Usage (dry-run CLI; prints and writes a report; never writes to the DB)::
+Usage (dry-run CLI; prints and writes a report; never writes to the DB,
+except settling the wholly separate ``fav_pilot_orders`` table as its very
+last step via ``_settle_pilot_orders_after_resolve`` -- issue #1567)::
 
     python -m src.scripts.resolve_bracket_outcomes
     python -m src.scripts.resolve_bracket_outcomes --bracket-evals logs/bracket_evals.jsonl \\
@@ -1791,6 +1793,46 @@ def run_dry_run(
     return 0
 
 
+def _settle_pilot_orders_after_resolve(db_path: Path, allow_network: bool = True) -> None:
+    """Isolated hook (issue #1567): settle any resolvable H4 favourite-pilot
+    orders right after this run's own outcome resolution, instead of
+    waiting for the next daily settle job (``src.scripts.settle``, ~12:00
+    UTC) or the next hourly poll-loop guard
+    (``favourite_pilot.maybe_settle_pilot_orders_hourly``) -- this is the
+    "right after the resolve-outcomes job runs" leg of the fix, called
+    once per run from ``main()``.
+
+    This module's own resolution logic (``resolve_bracket_outcomes()``,
+    ``run_dry_run()``) is deliberately read-only (see the module docstring)
+    -- this hook is the one exception, opening its own writable
+    ``Database`` handle scoped to this function only, to settle the
+    wholly separate ``fav_pilot_orders`` table (no dependency on, and no
+    effect on, ``bracket_evals``/``settlements``/the dry-run report).
+
+    ``allow_network`` mirrors this CLI's own ``--no-network`` flag: when
+    set, the direct-Gamma leg (``fetch_gamma_live=True``) is skipped and
+    the hook falls back to the existing DB/cache-only ``load_outcomes``
+    path, keeping "``--no-network`` issues zero HTTP requests" true for
+    the whole process, not just this module's own resolution.
+
+    Never raises: a failure here must not fail the resolve-outcomes job
+    itself.
+    """
+    try:
+        from src.data.db import Database
+        from src.strategy.favourite_pilot import settle_pilot_orders
+
+        db = Database(str(db_path))
+        try:
+            settle_pilot_orders(db, db_path=db_path, fetch_gamma_live=allow_network)
+        finally:
+            db.close()
+    except Exception:
+        log.warning(
+            "[resolve_bracket_outcomes] fav-pilot settle-after-resolve failed", exc_info=True,
+        )
+
+
 def main(argv: "list[str] | None" = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bracket-evals", type=Path, default=BRACKET_EVALS_JSONL)
@@ -1809,12 +1851,18 @@ def main(argv: "list[str] | None" = None) -> int:
                          "METAR observed highs (pre-#860 behaviour; NOT suitable for the "
                          "#822 M3 verdict -- see #644)")
     args = ap.parse_args(argv)
-    return run_dry_run(
+    rc = run_dry_run(
         args.bracket_evals, args.db, args.out, args.run_date,
         use_gamma=not args.no_gamma,
         allow_network=not args.no_network,
         gamma_cache_path=args.gamma_cache,
     )
+    # Issue #1567: settle any resolvable fav-pilot orders right after this
+    # run's own outcome resolution, regardless of rc -- a report-writing
+    # failure/early-return above must not block settlement, same isolation
+    # discipline as every other hook in this pipeline.
+    _settle_pilot_orders_after_resolve(args.db, allow_network=not args.no_network)
+    return rc
 
 
 if __name__ == "__main__":
