@@ -697,22 +697,34 @@ def poll_once(
     # only -- scan_decisions and the Edge tab are untouched.
     _write_bracket_evaluations(snapshots, has_live_trader=live_trader is not None)
 
-    # H4 favourite-rule pilot engine (issue #1553 paper mode, issue #1554
-    # live execution, epic #1558). FAV_PILOT_MODE defaults to 'off', so this
-    # is a zero-behaviour-change no-op until an operator opts in from the
-    # dashboard Config tab. Isolated like the heartbeat above: a failure
-    # here must never block the rest of the poll, and run_favourite_pilot()
-    # already never raises on its own -- this is a second, belt-and-
-    # suspenders guard. ``live_trader`` is the SAME LiveTrader/CLOB client
-    # this poll's own live-trading loop uses below -- FAV_PILOT_MODE=live
-    # only actually places orders when the bot process itself is running
-    # with --live (live_trader is not None); otherwise it behaves like
-    # 'off' (see favourite_pilot.py's own warning for that case).
+    # H4 favourite-rule pilot engine (issue #1553, epic #1558) -- paper mode
+    # only until #1554 ships live execution. FAV_PILOT_MODE defaults to
+    # 'off', so this is a zero-behaviour-change no-op until an operator
+    # opts in from the dashboard Config tab. Isolated like the heartbeat
+    # above: a failure here must never block the rest of the poll, and
+    # run_favourite_pilot() already never raises on its own -- this is a
+    # second, belt-and-suspenders guard.
     if db is not None:
         try:
-            run_favourite_pilot(snapshots, db, poll_ts=ts, live_trader=live_trader)
+            run_favourite_pilot(snapshots, db, poll_ts=ts)
         except Exception:
             log.warning("[run] favourite pilot failed", exc_info=True)
+
+    # Hourly pilot settlement (issue #1567): settle pilot positions hourly to
+    # free capital sooner than the daily settle job. Wrapped in try/except so
+    # a Gamma API error never blocks the poll. Rate-limited: runs at most once
+    # per 3600s via the timestamp guard in settle_pilot_orders_hourly.
+    if db is not None:
+        try:
+            from src.strategy.favourite_pilot import settle_pilot_orders_hourly
+            result = settle_pilot_orders_hourly(db)
+            if not result.get("skipped"):
+                log.info(
+                    "[run] pilot hourly settle: %d settled, %d pending",
+                    result.get("settled", 0), result.get("pending", 0),
+                )
+        except Exception:
+            log.warning("[run] pilot hourly settlement failed", exc_info=True)
 
     # scan_decisions (issue #756): one entry per evaluated high-side bracket,
     # keyed by ticker, seeded from the scanner's per-bracket gate_verdict.

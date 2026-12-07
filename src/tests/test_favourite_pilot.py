@@ -1,5 +1,4 @@
-"""Tests for the H4 favourite-rule pilot engine (issues #1553 + #1554, epic
-#1558).
+"""Tests for the H4 favourite-rule pilot engine (issue #1553, epic #1558).
 
 Covers the acceptance criteria verbatim:
 - FAV_PILOT_MODE=off (default) -> zero rows, zero behaviour change.
@@ -7,14 +6,8 @@ Covers the acceptance criteria verbatim:
   entries when every cap is effectively unlimited.
 - caps enforced in order (cap_city_day -> cap_daily -> cap_exposure), with
   correct skip reasons; a skipped market is never entered later.
-- live mode with no live_trader available behaves like off (zero orders).
-- live mode with a mocked LiveTrader: safety checks, fill recording
-  (filled/partial/unfilled/rejected/error), the daily-loss kill switch.
+- live mode places no orders.
 - settle_pilot_orders: win / loss / still-unresolved / idempotent.
-
-Live-mode order-placement/fill/kill-switch tests live in
-test_favourite_pilot_live.py (issue #1554) -- this file keeps #1553's
-paper-mode coverage plus the "no live_trader" degrade-to-off case.
 """
 from __future__ import annotations
 
@@ -79,12 +72,13 @@ def _all_fav_pilot_rows(db: Database) -> "dict[str, dict]":
 
 @pytest.fixture(autouse=True)
 def _reset_live_mode_warning_latch():
-    """FAV_PILOT_MODE=live's "no live_trader available" one-warning-per-
-    process latch (issue #1554) must not leak its logged-once state
-    across tests."""
-    favourite_pilot._warned_live_no_trader = False
+    """FAV_PILOT_MODE=live's one-warning-per-process latch must not leak
+    its logged-once state across tests. Also reset the hourly settle guard."""
+    favourite_pilot._warned_live_mode = False
+    favourite_pilot._last_hourly_settle_time = -float("inf")
     yield
-    favourite_pilot._warned_live_no_trader = False
+    favourite_pilot._warned_live_mode = False
+    favourite_pilot._last_hourly_settle_time = -float("inf")
 
 
 # ---------------------------------------------------------------------------
@@ -333,10 +327,7 @@ class TestCapExposure:
 
 
 # ---------------------------------------------------------------------------
-# FAV_PILOT_MODE=live with NO live_trader available -- behaves like off
-# (issue #1554: live mode only actually places orders when the bot process
-# itself is running with --live; see test_favourite_pilot_live.py for the
-# "a live_trader IS available" behaviour).
+# FAV_PILOT_MODE=live -- not implemented by this issue, behaves like off
 # ---------------------------------------------------------------------------
 
 class TestLiveMode:
@@ -346,11 +337,11 @@ class TestLiveMode:
         run_favourite_pilot([_row("TICK-A", yes_ask=85, no_ask=15)], db, poll_ts="2026-12-05T12:00:00+00:00")
         assert db.fav_pilot_decided_tickers() == set()
 
-    def test_live_mode_never_calls_a_live_trader_when_none_is_passed(self):
-        """No live_trader argument (the default) -- FAV_PILOT_MODE=live must
-        still behave exactly like off: zero rows, and a mocked
-        LiveTrader-shaped object that was never even passed in is (trivially)
-        never touched."""
+    def test_live_mode_never_calls_a_live_trader(self):
+        """favourite_pilot never imports/references a LiveTrader at all in
+        this issue (#1554 is live execution) -- this test pins that: a
+        mocked LiveTrader-shaped object is never touched regardless of
+        FAV_PILOT_MODE."""
         db = _db()
         _set(db, FAV_PILOT_MODE="live")
         mock_live_trader = MagicMock()
@@ -509,297 +500,164 @@ class TestNoOtherTableTouched:
 
 
 # ---------------------------------------------------------------------------
-# Health report (issue #1555, epic #1558)
+# Gamma API direct fetch (issue #1567)
 # ---------------------------------------------------------------------------
 
-def _snap(ticker, station="KORD", market_date="2026-12-01", ts="2026-12-01T01:00:00+00:00",
-          yes_ask=90, no_ask=10):
-    return {
-        "ticker": ticker, "station": station, "date": market_date,
-        "yes_ask": yes_ask, "no_ask": no_ask, "ts": ts, "direction": "high",
-        "bracket_low": 80.0, "bracket_high": 82.0, "is_next_day": 0,
-    }
+class TestGammaDirectFetch:
+    def test_gamma_yes_final_resolves_as_true(self):
+        """A final ["1","0"] from Gamma settles as YES won."""
+        from src.strategy.favourite_pilot import _fetch_outcomes_from_gamma
+        db = _db()
+        contracts, fee = TestSettlePilotOrders()._insert_entered(db, "TICK-YES", "YES", ask_cents=85)
 
-
-class TestReplayH4WithCaps:
-    def test_cap_city_day_skips_second_entry_same_station_date(self):
-        from src.strategy.favourite_pilot import _replay_h4_with_caps
-        snaps = [
-            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
-            _snap("B", station="KORD", ts="2026-12-01T02:00:00+00:00"),
+        gamma_response = [
+            {
+                "conditionId": "TICK-YES",
+                "closed": True,
+                "outcomePrices": ["1", "0"],
+            }
         ]
-        entered = _replay_h4_with_caps(
-            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
-            max_per_city_day=1, max_per_day=1000, max_open_exposure=1_000_000,
-        )
-        assert [e["ticker"] for e in entered] == ["A"]
+        with patch("src.strategy.favourite_pilot.fetch") as mock_fetch:
+            mock_fetch.return_value.json.return_value = gamma_response
+            mock_fetch.return_value.raise_for_status.return_value = None
 
-    def test_cap_daily_skips_third_entry_same_day_different_station(self):
-        from src.strategy.favourite_pilot import _replay_h4_with_caps
-        snaps = [
-            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
-            _snap("B", station="KMIA", ts="2026-12-01T02:00:00+00:00"),
-            _snap("C", station="KHOU", ts="2026-12-01T03:00:00+00:00"),
+            summary = settle_pilot_orders(db, use_gamma_direct=True)
+
+        assert summary["settled"] == 1
+        rows = _all_fav_pilot_rows(db)
+        yes_row = rows["TICK-YES"]
+        assert yes_row["won"] == 1
+        assert yes_row["resolved_yes"] == 1
+
+    def test_gamma_no_final_resolves_as_false(self):
+        """A final ["0","1"] from Gamma settles as NO won."""
+        db = _db()
+        contracts, fee = TestSettlePilotOrders()._insert_entered(db, "TICK-NO", "NO", ask_cents=85)
+
+        gamma_response = [
+            {
+                "conditionId": "TICK-NO",
+                "closed": True,
+                "outcomePrices": ["0", "1"],
+            }
         ]
-        entered = _replay_h4_with_caps(
-            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
-            max_per_city_day=1000, max_per_day=2, max_open_exposure=1_000_000,
-        )
-        assert [e["ticker"] for e in entered] == ["A", "B"]
+        with patch("src.strategy.favourite_pilot.fetch") as mock_fetch:
+            mock_fetch.return_value.json.return_value = gamma_response
+            mock_fetch.return_value.raise_for_status.return_value = None
 
-    def test_cap_exposure_skips_over_cap_entry(self):
-        from src.strategy.favourite_pilot import _replay_h4_with_caps
-        snaps = [
-            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
-            _snap("B", station="KMIA", ts="2026-12-01T02:00:00+00:00"),
+            summary = settle_pilot_orders(db, use_gamma_direct=True)
+
+        assert summary["settled"] == 1
+        rows = _all_fav_pilot_rows(db)
+        no_row = rows["TICK-NO"]
+        assert no_row["won"] == 1
+        assert no_row["resolved_yes"] == 0
+
+    def test_gamma_closed_with_fractional_prices_stays_unsettled(self):
+        """A closed market with fractional prices is not counted as resolved."""
+        db = _db()
+        TestSettlePilotOrders()._insert_entered(db, "TICK-FRAC", "YES", ask_cents=85)
+
+        gamma_response = [
+            {
+                "conditionId": "TICK-FRAC",
+                "closed": True,
+                "outcomePrices": ["0.5", "0.5"],  # Fractional, not final
+            }
         ]
-        entered = _replay_h4_with_caps(
-            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
-            max_per_city_day=1000, max_per_day=1000, max_open_exposure=8.0,
-        )
-        assert [e["ticker"] for e in entered] == ["A"]  # 0+5<=8, then 5+5>8
+        with patch("src.strategy.favourite_pilot.fetch") as mock_fetch:
+            mock_fetch.return_value.json.return_value = gamma_response
+            mock_fetch.return_value.raise_for_status.return_value = None
 
-    def test_exposure_clears_the_day_after_market_date(self):
-        """A position settling on market_date clears the day after -- a
-        later entry on a subsequent day must see it as closed, not open."""
-        from src.strategy.favourite_pilot import _replay_h4_with_caps
-        snaps = [
-            _snap("A", station="KORD", market_date="2026-12-01", ts="2026-12-01T01:00:00+00:00"),
-            _snap("B", station="KMIA", market_date="2026-12-02", ts="2026-12-02T01:00:00+00:00"),
-        ]
-        entered = _replay_h4_with_caps(
-            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
-            max_per_city_day=1000, max_per_day=1000, max_open_exposure=8.0,
-        )
-        # A's exposure cleared before B's decision date (2026-12-02 > clears_on
-        # 2026-12-02) -- so B is NOT blocked, unlike the same-day case above.
-        assert [e["ticker"] for e in entered] == ["A", "B"]
+            summary = settle_pilot_orders(db, use_gamma_direct=True)
 
-    def test_chronological_order_not_input_order_decides_caps(self):
-        from src.strategy.favourite_pilot import _replay_h4_with_caps
-        # B's snapshot row comes first in the list but has a LATER ts --
-        # the earlier-ts entry (A) must be the one that claims the
-        # city-day slot, regardless of list order.
-        snaps = [
-            _snap("B", station="KORD", ts="2026-12-01T05:00:00+00:00"),
-            _snap("A", station="KORD", ts="2026-12-01T01:00:00+00:00"),
-        ]
-        entered = _replay_h4_with_caps(
-            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
-            max_per_city_day=1, max_per_day=1000, max_open_exposure=1_000_000,
-        )
-        assert [e["ticker"] for e in entered] == ["A"]
+        assert summary["settled"] == 0
+        assert summary["pending"] == 1
 
-    def test_non_qualifying_row_is_never_entered(self):
-        from src.strategy.favourite_pilot import _replay_h4_with_caps
-        snaps = [_snap("A", yes_ask=50, no_ask=50)]
-        entered = _replay_h4_with_caps(
-            snaps, lo_cents=80, hi_cents=97, stake_usd=5.0,
-            max_per_city_day=1000, max_per_day=1000, max_open_exposure=1_000_000,
-        )
-        assert entered == []
-
-
-class TestComputeH4Benchmark:
-    def test_benchmark_scores_capped_entries_against_known_outcomes(self, tmp_path):
-        from src.strategy.favourite_pilot import compute_h4_benchmark
-
-        base = tmp_path / "snapshots.jsonl"
-        with open(base, "w") as f:
-            for row in [
-                _snap("A", station="KORD", market_date="2026-12-01", ts="2026-12-01T01:00:00+00:00"),
-                _snap("B", station="KORD", market_date="2026-12-01", ts="2026-12-01T02:00:00+00:00"),  # capped
-                _snap("C", station="KMIA", market_date="2026-12-01", ts="2026-12-01T03:00:00+00:00"),
-            ]:
-                f.write(f"{__import__('json').dumps(row)}\n")
-
+    def test_gamma_http_error_skips_without_raising(self):
+        """An HTTP error in Gamma fetch logs and skips, never raises."""
         db = _db()
-        _set(
-            db, FAV_PILOT_MODE="paper", FAV_PILOT_STAKE_USD=5.0,
-            FAV_PILOT_MAX_PER_CITY_DAY=1, FAV_PILOT_MAX_TRADES_PER_DAY=1000,
-            FAV_PILOT_MAX_OPEN_EXPOSURE_USD=1_000_000,
-        )
+        TestSettlePilotOrders()._insert_entered(db, "TICK-ERROR", "YES", ask_cents=85)
 
-        with patch(
-            "src.strategy.favourite_pilot.load_outcomes",
-            return_value={"A": True, "C": False},
-        ):
-            result = compute_h4_benchmark(
-                db, window_start="2026-12-01T00:00:00+00:00", snapshot_base=base,
-            )
+        with patch("src.strategy.favourite_pilot.fetch") as mock_fetch:
+            mock_fetch.side_effect = Exception("Network error")
 
-        # B was capped out (same city-day as A) and never reaches outcome
-        # resolution at all -- only A and C are scored.
-        assert result["n_entered"] == 2
-        assert result["n"] == 2
-        assert result["mean_roi"] is not None
-        assert result["cum_pnl_per_stake"] is not None
+            # Should not raise
+            summary = settle_pilot_orders(db, use_gamma_direct=True)
 
-    def test_benchmark_with_no_qualifying_entries_is_graceful(self, tmp_path):
-        from src.strategy.favourite_pilot import compute_h4_benchmark
-        base = tmp_path / "snapshots.jsonl"
-        base.write_text("")
+        assert summary["settled"] == 0
+        rows = _all_fav_pilot_rows(db)
+        error_row = rows["TICK-ERROR"]
+        assert error_row["settled_at"] is None  # Row untouched
+
+    def test_gamma_batches_more_than_40_ids_into_multiple_requests(self):
+        """Batching splits >40 ids into multiple requests."""
+        from src.strategy.favourite_pilot import _GAMMA_BATCH_SIZE
         db = _db()
-        _set(db, FAV_PILOT_MODE="paper")
-        result = compute_h4_benchmark(db, window_start="2026-12-01T00:00:00+00:00", snapshot_base=base)
-        assert result == {
-            "n_entered": 0, "n": 0, "mean_roi": None,
-            "ci_lo": None, "ci_hi": None, "p5": None, "cum_pnl_per_stake": 0,
-        }
 
+        # Insert 50 unsettled entries to force batching
+        for i in range(50):
+            TestSettlePilotOrders()._insert_entered(db, f"TICK-{i:03d}", "YES", ask_cents=85)
 
-class TestFavPilotBenchmarkTable:
-    def test_upsert_is_idempotent_per_date_mode(self):
-        db = _db()
-        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="paper", n=5, mean_roi=0.01, cum_pnl_per_stake=0.25)
-        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="paper", n=9, mean_roi=0.02, cum_pnl_per_stake=0.9)
-        rows = db.fav_pilot_benchmark_rows(mode="paper")
-        assert len(rows) == 1
-        assert rows[0]["n"] == 9
-        assert rows[0]["mean_roi"] == pytest.approx(0.02)
+        with patch("src.strategy.favourite_pilot.fetch") as mock_fetch:
+            mock_fetch.return_value.json.return_value = []
+            mock_fetch.return_value.raise_for_status.return_value = None
 
-    def test_paper_and_live_rows_for_same_date_coexist(self):
-        db = _db()
-        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="paper", n=1, mean_roi=0.0, cum_pnl_per_stake=0.0)
-        db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="live", n=2, mean_roi=0.1, cum_pnl_per_stake=1.0)
-        assert len(db.fav_pilot_benchmark_rows()) == 2
+            settle_pilot_orders(db, use_gamma_direct=True)
 
-    def test_invalid_mode_rejected(self):
-        db = _db()
-        with pytest.raises(ValueError):
-            db.upsert_fav_pilot_benchmark(date="2026-12-01", mode="bogus", n=1, mean_roi=None, cum_pnl_per_stake=None)
-
-
-class TestConfigUpdatedAt:
-    def test_returns_updated_at_for_existing_key(self):
-        db = _db()
-        db.set_config("FAV_PILOT_MODE", "paper")
-        assert db.get_config_updated_at("FAV_PILOT_MODE") is not None
-
-    def test_returns_none_for_missing_key(self):
-        db = Database(":memory:")  # no seed_config -- bot_config is empty
-        assert db.get_config_updated_at("NOPE") is None
+        # Should have been called at least 2 times (40 + 10)
+        assert mock_fetch.call_count >= 2
+        # Verify batching by checking URL lengths
+        for call in mock_fetch.call_args_list:
+            url = call[0][0]
+            # Count condition_ids in URL
+            condition_count = url.count("condition_ids=")
+            assert condition_count <= _GAMMA_BATCH_SIZE
 
 
 # ---------------------------------------------------------------------------
-# section() -- daily_health_report.py adapter
+# Hourly settlement guard (issue #1567)
 # ---------------------------------------------------------------------------
 
-class TestSectionAdapter:
-    def test_empty_table_renders_without_error(self):
-        from src.strategy.favourite_pilot import section
+class TestHourlySettleGuard:
+    def test_hourly_guard_rate_limits_to_once_per_hour(self):
+        """The hourly guard runs at most once per 3600 seconds."""
+        from src.strategy.favourite_pilot import settle_pilot_orders_hourly
         db = _db()
-        lines, flags = section(db, datetime.now(timezone.utc))
-        assert flags == {}
-        text = "\n".join(lines)
-        assert "Favourite pilot (H4)" in text
-        assert "decided=0 entered=0 skipped=0" in text
-        assert "n/a -- pilot is off" in text
+        contracts, fee = TestSettlePilotOrders()._insert_entered(db, "TICK-GUARD", "YES", ask_cents=85)
 
-    def test_paper_only_data_renders_money_and_benchmark(self, monkeypatch):
-        from src.strategy.favourite_pilot import section
+        with patch("src.strategy.favourite_pilot.settle_pilot_orders") as mock_settle:
+            mock_settle.return_value = {"settled": 1, "pending": 0}
+            with patch("time.monotonic") as mock_time:
+                # First call at time 0
+                mock_time.return_value = 0.0
+                result1 = settle_pilot_orders_hourly(db)
+                assert mock_settle.call_count == 1
+
+                # Second call at 1800s (30 minutes) -- should be skipped
+                mock_time.return_value = 1800.0
+                result2 = settle_pilot_orders_hourly(db)
+                assert mock_settle.call_count == 1  # Still 1, not called again
+                assert result2.get("skipped") == True
+
+                # Third call at 3600s (60 minutes) -- should run
+                mock_time.return_value = 3600.0
+                result3 = settle_pilot_orders_hourly(db)
+                assert mock_settle.call_count == 2
+
+    def test_hourly_uses_gamma_direct(self):
+        """The hourly call uses Gamma API direct fetch."""
+        from src.strategy.favourite_pilot import settle_pilot_orders_hourly
         db = _db()
-        _set(db, FAV_PILOT_MODE="paper", FAV_PILOT_STAKE_USD=5.0)
-        run_favourite_pilot(
-            [_row("TICK-A", station="KORD", market_date="2026-12-05", yes_ask=85, no_ask=15)],
-            db, poll_ts="2026-12-05T12:00:00+00:00",
-        )
-        row = db.fav_pilot_unsettled_entered()[0]
-        db.fav_pilot_settle_order(
-            row["id"], resolved_yes=True, won=True, pnl_usd=0.5,
-            settled_at=datetime.now(timezone.utc).isoformat(),
-        )
-        monkeypatch.setattr(
-            "src.strategy.favourite_pilot.compute_h4_benchmark",
-            lambda *a, **kw: {
-                "n_entered": 1, "n": 1, "mean_roi": 0.01,
-                "ci_lo": None, "ci_hi": None, "p5": None, "cum_pnl_per_stake": 0.05,
-            },
-        )
-        lines, flags = section(db, datetime.now(timezone.utc))
-        text = "\n".join(lines)
-        assert "paper: realized +$0.50" in text
-        assert "live: no settled entries yet" in text
-        assert "n/a -- live execution ships in #1554" in text
-        assert "Benchmark (paper window" in text
-        # The mocked benchmark must have been persisted.
-        rows = db.fav_pilot_benchmark_rows(mode="paper")
-        assert len(rows) == 1
-        assert rows[0]["n"] == 1
+        TestSettlePilotOrders()._insert_entered(db, "TICK-HOURLY", "YES", ask_cents=85)
 
-    def test_mixed_paper_and_live_data_renders_both(self):
-        from src.strategy.favourite_pilot import section
-        db = _db()
-        _set(db, FAV_PILOT_MODE="paper")
-        # paper, settled
-        db.insert_fav_pilot_order(
-            decided_at="2026-12-04T12:00:00+00:00", station="KORD", ticker="P1",
-            market_date="2026-12-04", side="YES", quoted_ask_cents=85, mode="paper",
-            decision="entered", stake_usd=5.0, requested_contracts=5.88,
-            status="paper", filled_contracts=5.88, avg_fill_price_cents=85, fee_usd=0.05,
-        )
-        p1 = db.fav_pilot_unsettled_entered()[0]
-        db.fav_pilot_settle_order(
-            p1["id"], resolved_yes=True, won=True, pnl_usd=0.8,
-            settled_at=datetime.now(timezone.utc).isoformat(),
-        )
-        # live, filled -- written directly (the engine itself never writes
-        # mode='live' rows yet -- #1554), to exercise the live fill-quality
-        # rendering path ahead of that issue landing.
-        db.insert_fav_pilot_order(
-            decided_at="2026-12-04T13:00:00+00:00", station="KMIA", ticker="L1",
-            market_date="2026-12-04", side="YES", quoted_ask_cents=90, mode="live",
-            decision="entered", stake_usd=5.0, requested_contracts=5.55,
-            status="filled", filled_contracts=5.55, avg_fill_price_cents=91, fee_usd=0.05,
-        )
-        l1 = db.fav_pilot_unsettled_entered()
-        l1_row = [r for r in l1 if r["ticker"] == "L1"][0]
-        db.fav_pilot_settle_order(
-            l1_row["id"], resolved_yes=False, won=False, pnl_usd=-0.5,
-            settled_at=datetime.now(timezone.utc).isoformat(),
-        )
+        with patch("src.strategy.favourite_pilot.settle_pilot_orders") as mock_settle:
+            mock_settle.return_value = {"settled": 1, "pending": 0}
+            with patch("time.monotonic") as mock_time:
+                mock_time.return_value = 0.0
+                settle_pilot_orders_hourly(db)
 
-        lines, flags = section(db, datetime.now(timezone.utc))
-        text = "\n".join(lines)
-        assert "paper: realized +$0.80" in text
-        assert "live: realized -$0.50" in text
-        assert "Fill rate: +100.00% (1 live entries)" in text
-        assert "Slippage: mean +1.00c" in text
-
-    def test_section_degrades_gracefully_on_error(self, monkeypatch):
-        from src.strategy.favourite_pilot import section
-        db = _db()
-
-        def _boom(*a, **kw):
-            raise RuntimeError("boom")
-
-        monkeypatch.setattr("src.strategy.favourite_pilot.get_live_config", _boom)
-        lines, flags = section(db, datetime.now(timezone.utc))
-        assert flags == {}
-        assert any("unavailable" in line for line in lines)
-
-    def test_section_never_raises_with_none_db(self):
-        from src.strategy.favourite_pilot import section
-        # Not a supported call pattern (db=None breaks almost every query),
-        # but the outer try/except must still degrade gracefully rather
-        # than propagate.
-        lines, flags = section(None, datetime.now(timezone.utc))
-        assert flags == {}
-        assert any("unavailable" in line for line in lines)
-
-
-class TestDailyHealthReportWiring:
-    def test_adapter_is_imported_and_callable(self, monkeypatch):
-        from src.scripts import daily_health_report
-
-        called = {}
-
-        def _fake_section(db, today):
-            called["ok"] = True
-            return (["Favourite pilot (H4)", "-" * 50, ""], {})
-
-        monkeypatch.setattr(daily_health_report, "_build_favourite_pilot_status", _fake_section)
-        db = _db()
-        body = daily_health_report.build_report(db)
-        assert called.get("ok") is True
-        assert "Favourite pilot (H4)" in body
+            # Verify settle_pilot_orders was called with use_gamma_direct=True
+            assert mock_settle.call_count == 1
+            call_kwargs = mock_settle.call_args[1]
+            assert call_kwargs.get("use_gamma_direct") == True

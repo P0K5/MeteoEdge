@@ -1746,6 +1746,21 @@ def run_dry_run(
         gamma_cache_path=gamma_cache_path,
     )
 
+    # Settle pilot orders right after outcomes are resolved (issue #1567).
+    # Wrapped in try/except so any failure doesn't block the report.
+    try:
+        from src.data.db import Database
+        from src.strategy.favourite_pilot import settle_pilot_orders
+        db = Database()
+        result = settle_pilot_orders(db, db_path=db_path, use_gamma_direct=False)
+        if result.get("settled", 0) > 0 or result.get("pending", 0) > 0:
+            log.info(
+                "[resolve_bracket_outcomes] settle_pilot_orders: %d settled, %d pending",
+                result.get("settled", 0), result.get("pending", 0),
+            )
+    except Exception:
+        log.warning("[resolve_bracket_outcomes] pilot settlement failed", exc_info=True)
+
     if counts.get("raw_rows", 0) == 0:
         log.info(
             "[resolve_bracket_outcomes] no rows found under %s (rotated sources) -- "
