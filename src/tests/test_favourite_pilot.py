@@ -638,7 +638,7 @@ class TestHourlySettleGuard:
                 mock_time.return_value = 1800.0
                 result2 = settle_pilot_orders_hourly(db)
                 assert mock_settle.call_count == 1  # Still 1, not called again
-                assert result2.get("skipped") == True
+                assert result2.get("skipped") is True
 
                 # Third call at 3600s (60 minutes) -- should run
                 mock_time.return_value = 3600.0
@@ -660,4 +660,4 @@ class TestHourlySettleGuard:
             # Verify settle_pilot_orders was called with use_gamma_direct=True
             assert mock_settle.call_count == 1
             call_kwargs = mock_settle.call_args[1]
-            assert call_kwargs.get("use_gamma_direct") == True
+            assert call_kwargs.get("use_gamma_direct") is True
