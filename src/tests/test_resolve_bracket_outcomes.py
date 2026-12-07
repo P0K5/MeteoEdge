@@ -51,6 +51,7 @@ from src.scripts.resolve_bracket_outcomes import (
     load_gamma_cache,
     load_settlement_outcomes,
     load_settlement_rows,
+    main,
     resolve_bracket_outcomes,
     resolve_bracket_rows,
     resolve_gamma_outcomes,
@@ -1901,3 +1902,77 @@ class TestGammaRepairAttribution:
             ],
         )
         assert "**Unexplained mismatches (non-gamma-sourced): 0.**" in text
+
+
+# ---------------------------------------------------------------------------
+# Fav-pilot settle-after-resolve hook (issue #1567)
+# ---------------------------------------------------------------------------
+
+class TestFavPilotSettleAfterResolve:
+    """``main()`` calls ``_settle_pilot_orders_after_resolve`` exactly once
+    per run, right after ``run_dry_run`` -- so a resolved pilot position is
+    settled within minutes of this job running, instead of waiting for the
+    next daily settle job at 12:00 UTC. The hook itself is isolated (opens
+    its own writable Database, never raises) -- tested directly against
+    ``src.strategy.favourite_pilot.settle_pilot_orders`` so these tests
+    never need real network access.
+    """
+
+    def test_main_calls_the_hook_once_with_the_resolved_db_path(self, tmp_path):
+        bracket_evals = tmp_path / "no_bracket_evals.jsonl"
+        db_path = tmp_path / "meteoedge.db"
+        with patch(
+            "src.scripts.resolve_bracket_outcomes._settle_pilot_orders_after_resolve"
+        ) as mock_hook:
+            rc = main([
+                "--bracket-evals", str(bracket_evals),
+                "--db", str(db_path),
+                "--out", str(tmp_path / "out"),
+            ])
+        assert rc == 0
+        mock_hook.assert_called_once_with(db_path, allow_network=True)
+
+    def test_no_network_flag_disables_the_gamma_live_leg(self, tmp_path):
+        bracket_evals = tmp_path / "no_bracket_evals.jsonl"
+        db_path = tmp_path / "meteoedge.db"
+        with patch(
+            "src.scripts.resolve_bracket_outcomes._settle_pilot_orders_after_resolve"
+        ) as mock_hook:
+            main([
+                "--bracket-evals", str(bracket_evals),
+                "--db", str(db_path),
+                "--out", str(tmp_path / "out"),
+                "--no-network",
+            ])
+        mock_hook.assert_called_once_with(db_path, allow_network=False)
+
+    def test_hook_calls_settle_pilot_orders_with_fetch_gamma_live(self, tmp_path):
+        from src.scripts.resolve_bracket_outcomes import _settle_pilot_orders_after_resolve
+
+        db_path = tmp_path / "meteoedge.db"
+        with patch("src.strategy.favourite_pilot.settle_pilot_orders") as mock_settle:
+            _settle_pilot_orders_after_resolve(db_path, allow_network=True)
+
+        mock_settle.assert_called_once()
+        _, kwargs = mock_settle.call_args
+        assert kwargs["fetch_gamma_live"] is True
+        assert kwargs["db_path"] == db_path
+
+    def test_hook_passes_allow_network_false_through_as_fetch_gamma_live(self, tmp_path):
+        from src.scripts.resolve_bracket_outcomes import _settle_pilot_orders_after_resolve
+
+        db_path = tmp_path / "meteoedge.db"
+        with patch("src.strategy.favourite_pilot.settle_pilot_orders") as mock_settle:
+            _settle_pilot_orders_after_resolve(db_path, allow_network=False)
+
+        _, kwargs = mock_settle.call_args
+        assert kwargs["fetch_gamma_live"] is False
+
+    def test_hook_never_raises_when_settle_pilot_orders_fails(self, tmp_path):
+        from src.scripts.resolve_bracket_outcomes import _settle_pilot_orders_after_resolve
+
+        db_path = tmp_path / "meteoedge.db"
+        with patch(
+            "src.strategy.favourite_pilot.settle_pilot_orders", side_effect=RuntimeError("boom"),
+        ):
+            _settle_pilot_orders_after_resolve(db_path, allow_network=True)  # must not raise
