@@ -26,6 +26,14 @@ remote host, a web dashboard. Specs in `docs/`, design specs in `docs/design/`.
   Never commit local changes to it on a PR branch; run the bootstrap locally
   only to refresh your own copy.
 
+## Agent environment
+
+- Worktrees come from the plugin's dev-workflow script (this repo no longer
+  has `scripts/ensure_worktree.sh`).
+- Non-Anthropic model backends: the launcher must set
+  `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` — values
+  per backend in `docs/OPERATIONS.md` → "Agent Team (Claude Code)".
+
 ## Commands — run exactly what CI runs, before every push
 
 - Lint: `python -m flake8 src/` (whole tree) and `bash scripts/check_prompt_drift.sh`

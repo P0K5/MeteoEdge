@@ -53,3 +53,31 @@ def test_detects_reinlined_graphify_rules(tmp_path):
     result = _run(tmp_path)
     assert result.returncode == 1
     assert "DRIFT" in result.stdout
+
+
+def test_rejects_plugin_owned_text_in_team_profile(tmp_path):
+    # Since #1570 the protocol text belongs to the agent-team plugin, so no file
+    # in this repo is allowed to carry it — not even the team profile.
+    claude_dir = tmp_path / ".claude"
+    claude_dir.mkdir()
+    (claude_dir / "team-profile.md").write_text(
+        "Board columns: Issue created and added to board -> Ready\n", encoding="utf-8")
+    (tmp_path / "CLAUDE.md").write_text("clean\n", encoding="utf-8")
+
+    result = _run(tmp_path)
+    assert result.returncode == 1
+    assert "team-profile.md" in result.stdout
+
+
+def test_ignores_agent_worktrees(tmp_path):
+    # .claude/worktrees/ holds full checkouts of other branches (possibly from
+    # before #1570); their files are not this tree's prompt surface.
+    wt = tmp_path / ".claude" / "worktrees" / "agent-old" / ".claude" / "instructions"
+    wt.mkdir(parents=True)
+    (wt / "governance.md").write_text(
+        "Use updateProjectV2ItemFieldValue to set status.\n", encoding="utf-8")
+    (tmp_path / "CLAUDE.md").write_text("clean\n", encoding="utf-8")
+
+    result = _run(tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "OK" in result.stdout
