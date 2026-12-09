@@ -6,12 +6,14 @@ manual/weekly batch pass — no per-session CI plumbing.**
 
 ## What it does
 
-The `reflect` skill (`.claude/skills/reflect/SKILL.md`) batch-analyzes recent
+The `reflect` skill (in the shared **agent-team** plugin, since #1570) batch-analyzes recent
 local Claude Code session transcripts for prompt inefficiencies — avoidable
 clarifications, redundant tool calls, repeated context re-establishment,
 instruction-induced verbosity — and opens **one consolidated proposal PR**
-with diffs against the prompt surface (`.claude/agents/`, `.claude/skills/`,
-`.claude/instructions/`, `agents/pm.md`, CLAUDE.md templates).
+with diffs against the prompt surface. Since the move to the plugin it also
+decides *where* each fix belongs — the plugin (shared by every project), this
+repo's `.claude/team-profile.md`, a project-only skill in `.claude/skills/`, or
+user-level settings — and can propose moving text between them.
 
 Nothing is ever auto-merged. Every proposal needs a human decision.
 
@@ -20,19 +22,19 @@ Nothing is ever auto-merged. Every proposal needs a human decision.
 In a Claude Code session at the repo root:
 
 ```
-/reflect            # or: "run a reflection pass over the last 10 sessions"
+/agent-team:reflect   # or: "run a reflection pass over the last 10 sessions"
 ```
 
 The skill drives four stages, all local-first:
 
-1. **Sanitize** — `scripts/sanitize_transcript.py` redacts keys, tokens, and
+1. **Sanitize** — the plugin's `sanitize_transcript.py` redacts keys, tokens, and
    PII from `~/.claude/projects/<project>/*.jsonl` copies. Raw transcripts
    never leave the machine. Redaction is best-effort: treat sanitized copies
    as sensitive, keep them out of git, and delete them after the run
    (if any are ever attached as CI artifacts, set retention ≤ 7 days).
-2. **Measure** — `scripts/reflection_metrics.py` logs tokens-per-completed-issue
+2. **Measure** — the plugin's `reflection_metrics.py` logs tokens-per-completed-issue
    to `docs/reflection/metrics.jsonl` (committed; this is the convergence metric).
-3. **Triage (cost guard)** — `scripts/reflect_triage.py` runs the cheap first
+3. **Triage (cost guard)** — the plugin's `reflect_triage.py` runs the cheap first
    pass on DeepSeek (reuses the `DEEPSEEK_API_KEY` already wired
    into CI). Claude is used only to turn confirmed findings into diffs.
 4. **Propose** — one PR on branch `reflect/<date>` with the proposal JSON
@@ -68,7 +70,7 @@ proposals — accumulating prompt edits without measured benefit is exactly the
 drift this loop exists to prevent. The pre-restructure baseline lives in
 `docs/reflection/baseline.md`.
 
-`scripts/reflection_metrics.py` bills tokens per-turn with a backend-aware
+`reflection_metrics.py` (plugin) bills tokens per-turn with a backend-aware
 formula (issue #931): Anthropic models report `input_tokens` as the
 uncached-only portion of the prompt, while other backends run through this
 repo (e.g. DeepSeek via the NVIDIA NIM proxy) report `input_tokens` as the

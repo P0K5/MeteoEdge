@@ -20,7 +20,7 @@
     delete it (or pass -Full) to force a complete, verified refresh.
 
     Exits 1 on failure (unreachable host, missing credentials, failed
-    verification) -- see .claude/skills/health-triage/SKILL.md for how an agent
+    verification) -- see .claude/skills/meteo-health-triage/SKILL.md for how an agent
     session should treat that.
 
 .PARAMETER Full

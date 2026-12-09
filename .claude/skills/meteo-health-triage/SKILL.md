@@ -1,6 +1,6 @@
 ---
-name: health-triage
-description: Tech Lead PM procedure for triaging a daily health report, bot log errors, or a "look at the data and tell me what's broken" request into verified, correctly-scoped issues. Use when the user pastes a health report, points at logs/ and data/, or asks whether an observed metric or alert is a real bug.
+name: meteo-health-triage
+description: MeteoEdge-only Tech Lead PM procedure for triaging a daily health report, bot log errors, or a "look at the data and tell me what's broken" request into verified, correctly-scoped issues. Use when the user pastes a health report, points at logs/ and data/, or asks whether an observed metric or alert is a real bug.
 ---
 
 # Health Report & Production Bug Triage (Tech Lead PM)
@@ -179,7 +179,7 @@ issue and re-scope it explicitly — do not silently edit the description.
 ## 5. File and register
 
 Group findings by root cause, not by symptom — one issue per defect, even when
-it surfaced as three report lines. Then follow **create-issues** for structure
+it surfaced as three report lines. Then follow **agent-team:create-issues** for structure
 and board registration, and label severity honestly (a silent data-loss bug
 outranks a cosmetic metric bug).
 
