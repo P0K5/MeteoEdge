@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(GH_TOKEN=* gh *)",
+      "Bash(export GH_TOKEN=*)",
+      "Bash(python -m pytest *)",
+      "Bash(python -m flake8 *)",
+      "Bash(git rebase *)"
+    ]
+  },
+  "extraKnownMarketplaces": {
+    "agent-team": {
+      "source": {
+        "source": "github",
+        "repo": "P0K5/agent-team"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "agent-team@agent-team": true
+  }
+}

@@ -92,6 +92,10 @@ Thumbs.db
 
 # Claude Code agent worktrees (temporary, never commit)
 .claude/worktrees/
+# PR body drafts written inside agent worktrees
+.pr-body-*.md
+# Shared project settings (enables the agent-team plugin) — exempt from *.json above
+!.claude/settings.json
 
 # Backend model config (active session config — local only, never commit)
 # Use .claude/model-config.anthropic.env or .claude/model-config.nvidia.env as presets
