@@ -2122,3 +2122,75 @@ class TestFavPilotOpenExposureUsdUsesFilledStake:
         db.fav_pilot_settle_order(row_id, resolved_yes=True, won=True, pnl_usd=1.0,
                                    settled_at="2026-12-05T20:00:00+00:00")
         assert db.fav_pilot_open_exposure_usd() == pytest.approx(0.0)
+
+
+class TestFavPilotModeFilteringIssue1574:
+    """Issue #1574: cap functions filter by mode so paper and live entries
+    compete only within their own mode's cap, not across modes."""
+
+    def test_cap_daily_paper_entries_do_not_block_live_entry(self):
+        """With 20 paper entries today and mode=live, cap_daily does not block a live entry."""
+        db = _db()
+        # Insert 20 paper entries on 2026-12-05
+        for i in range(20):
+            _insert_pilot_row(db, f"T-{i}", mode="paper",
+                              decided_at="2026-12-05T12:00:00+00:00")
+        # Verify that mode=paper sees all 20
+        assert db.fav_pilot_entries_count_day("2026-12-05", "paper") == 20
+        # Verify that mode=live sees 0
+        assert db.fav_pilot_entries_count_day("2026-12-05", "live") == 0
+        # So a live entry can still be made (cap is 20)
+        _insert_pilot_row(db, "T-live-1", mode="live",
+                          decided_at="2026-12-05T13:00:00+00:00")
+        assert db.fav_pilot_entries_count_day("2026-12-05", "live") == 1
+
+    def test_cap_city_day_paper_entries_do_not_block_live_entry(self):
+        """A paper entry for (station, market_date) does not block a live entry for the same pair."""
+        db = _db()
+        # Insert 1 paper entry for KORD on 2026-12-05
+        _insert_pilot_row(db, "T-paper", mode="paper", station="KORD",
+                          market_date="2026-12-05")
+        # Verify that mode=paper sees it
+        assert db.fav_pilot_entries_count_city_day("KORD", "2026-12-05", "paper") == 1
+        # Verify that mode=live sees 0 for the same pair
+        assert db.fav_pilot_entries_count_city_day("KORD", "2026-12-05", "live") == 0
+        # So a live entry for the same pair can be made
+        _insert_pilot_row(db, "T-live", mode="live", station="KORD",
+                          market_date="2026-12-05")
+        assert db.fav_pilot_entries_count_city_day("KORD", "2026-12-05", "live") == 1
+
+    def test_paper_exposure_does_not_count_toward_live_cap(self):
+        """Paper open exposure does not count toward live exposure."""
+        db = _db()
+        # Insert paper entry with $85 open exposure
+        # To get $85 of exposure with avg_fill_price_cents=100: filled_contracts = 85
+        _insert_pilot_row(db, "T-paper", mode="paper", status="paper",
+                          filled_contracts=85.0,
+                          avg_fill_price_cents=100, stake_usd=85.0, fee_usd=0.85)
+        # Paper exposure includes the $85
+        assert db.fav_pilot_open_exposure_usd(mode="paper") == pytest.approx(85.0)
+        # Live exposure excludes it (should be 0)
+        assert db.fav_pilot_open_exposure_usd(mode="live") == pytest.approx(0.0)
+        # So a live entry with $95 exposure would not be blocked by paper exposure
+        # To get $95 exposure with avg_fill_price_cents=100: filled_contracts = 95
+        _insert_pilot_row(db, "T-live", mode="live", status="filled",
+                          filled_contracts=95.0,
+                          avg_fill_price_cents=100, stake_usd=95.0, fee_usd=0.95)
+        assert db.fav_pilot_open_exposure_usd(mode="live") == pytest.approx(95.0)
+
+    def test_live_entries_including_unknown_status_count_toward_live_cap(self):
+        """Open live rows (including status='unknown' at full stake) still count toward live exposure."""
+        db = _db()
+        # Insert live entry with status='unknown' (full stake counts conservatively)
+        _insert_pilot_row(db, "T-unknown", mode="live", status="unknown",
+                          filled_contracts=None, avg_fill_price_cents=None,
+                          stake_usd=50.0, fee_usd=None)
+        # Insert live entry with status='filled'
+        _insert_pilot_row(db, "T-filled", mode="live", status="filled",
+                          filled_contracts=5.882352941176471,
+                          avg_fill_price_cents=85, stake_usd=5.0, fee_usd=0.05)
+        # Live exposure includes both
+        live_exposure = db.fav_pilot_open_exposure_usd(mode="live")
+        assert live_exposure == pytest.approx(55.0)  # 50.0 + 5.0
+        # Paper exposure is 0 (no paper entries)
+        assert db.fav_pilot_open_exposure_usd(mode="paper") == pytest.approx(0.0)
