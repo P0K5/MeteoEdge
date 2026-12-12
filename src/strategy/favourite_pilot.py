@@ -123,6 +123,7 @@ from src.scripts.favourite_rule_eval import (
     DEFAULT_FEE_RATE,
     DEFAULT_GAMMA_CACHE_PATH,
     ISSUE_1545_T0,
+    _filter_entries_since_boundary,
     build_trade_rows,
     clustered_bootstrap,
     fee_fraction,
@@ -1113,13 +1114,17 @@ def compute_h4_benchmark(
         live.get("FAV_PILOT_MAX_OPEN_EXPOSURE_USD", CONFIG_DEFAULTS["FAV_PILOT_MAX_OPEN_EXPOSURE_USD"])
     )
 
-    snapshots = load_snapshots(since=window_start, until=window_end, base=snapshot_base)
+    snapshots = load_snapshots(
+        since=window_start, until=window_end, base=snapshot_base, lookback_days=7
+    )
     entered = _replay_h4_with_caps(
         snapshots,
         lo_cents=lo_cents, hi_cents=hi_cents, stake_usd=stake_usd,
         max_per_city_day=max_per_city_day, max_per_day=max_per_day,
         max_open_exposure=max_open_exposure,
     )
+    # Filter to keep only entries whose first-qualifying ts >= window_start (issue #1572)
+    entered = _filter_entries_since_boundary(entered, window_start)
     outcomes = load_outcomes(
         {e["ticker"] for e in entered}, db_path=db_path, gamma_cache_path=gamma_cache_path
     )

@@ -94,7 +94,7 @@ import re
 import sqlite3
 import sys
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -211,13 +211,16 @@ def load_snapshots(
     since: str = ISSUE_1545_T0,
     until: "str | None" = None,
     base: Path = SNAPSHOTS_JSONL,
+    lookback_days: int = 0,
 ) -> "list[dict]":
     """Stream every ``direction='high'`` snapshot row with ``ts`` in
-    ``[since, until)`` across the rotated ``.jsonl``/``.jsonl.gz`` archive.
+    ``[actual_since, until)`` across the rotated ``.jsonl``/``.jsonl.gz`` archive.
 
-    A row with a missing/unparseable ``ts`` is dropped. ``direction``
-    defaults to 'high' for rows that predate issue #876 -- every row
-    ``scanner.py`` has ever written to this log carries ``direction='high'``,
+    When *lookback_days* > 0, *actual_since* = *since* - *lookback_days*
+    (issue #1572: load history to find entries' true first-qualifying polls,
+    before filtering). A row with a missing/unparseable ``ts`` is dropped.
+    ``direction`` defaults to 'high' for rows that predate issue #876 -- every
+    row ``scanner.py`` has ever written to this log carries ``direction='high'``,
     there has never been a 'low' row here.
 
     **File-level date pruning.** This archive accumulates one dated file
@@ -227,7 +230,7 @@ def load_snapshots(
     ``since``/``until`` filter below -- gets slower every day this module's
     daily-health-report section runs, in direct tension with that report's
     own "runs in ~seconds" design constraint. A dated file outside
-    ``[since.date(), until.date()]`` is skipped entirely, trusting the
+    ``[actual_since.date(), until.date()]`` is skipped entirely, trusting the
     filename's own rotation date (this is how ``log_rotation.py`` always
     writes these files -- a given day's rows always live in that day's
     dated file; an adversarially mis-dated row would still be correctly
@@ -241,6 +244,8 @@ def load_snapshots(
     raising.
     """
     since_dt = _parse_ts(since)
+    if lookback_days > 0 and since_dt is not None:
+        since_dt = since_dt - timedelta(days=lookback_days)
     until_dt = _parse_ts(until) if until else None
     since_date = since_dt.date() if since_dt is not None else None
     until_date = until_dt.date() if until_dt is not None else None
@@ -382,6 +387,30 @@ def select_first_qualifying_entries(
             "ts": row.get("ts"),
         }
     return list(best.values())
+
+
+def _filter_entries_since_boundary(
+    entries: "list[dict]",
+    since: str,
+) -> "list[dict]":
+    """Filter *entries* to keep only those whose first-qualifying ``ts`` is
+    at or after *since* (issue #1572).
+
+    When entries are selected from a lookback window, this filters them so
+    only markets whose first-qualifying poll happened at or after the
+    evaluation boundary are kept. A market whose first qualifying poll was
+    before *since* (even if it was polled again after *since*) is excluded.
+
+    Returns a list (possibly empty) of entries that survived the filter.
+    Entries with unparseable ``ts`` are dropped.
+    """
+    since_dt = _parse_ts(since)
+    if since_dt is None:
+        return entries  # can't filter, keep all
+    return [
+        e for e in entries
+        if _parse_ts(e.get("ts")) is not None and _parse_ts(e.get("ts")) >= since_dt
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -625,12 +654,13 @@ def evaluate(
         else (entry_rule,)
     )
 
-    snapshots = load_snapshots(since=since, until=until, base=snapshot_base)
+    snapshots = load_snapshots(since=since, until=until, base=snapshot_base, lookback_days=7)
 
     entries_by_rule: "dict[str, list[dict]]" = {}
     all_tickers: "set[str]" = set()
     for rk in rule_keys:
         entries = select_first_qualifying_entries(snapshots, hourly=(rk == ENTRY_RULE_HOURLY))
+        entries = _filter_entries_since_boundary(entries, since)
         entries_by_rule[rk] = entries
         all_tickers |= {e["ticker"] for e in entries}
 

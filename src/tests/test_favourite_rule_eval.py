@@ -62,11 +62,11 @@ def _snap(ticker="0xaaa", ts="2026-11-24T01:00:00+00:00", station="KORD",
 
 
 def _entry(ticker="0xaaa", station="KORD", date="2026-11-24", side="YES",
-           ask_cents=90, is_next_day=False, bracket_low=70.0, bracket_high=72.0):
+           ask_cents=90, is_next_day=False, bracket_low=70.0, bracket_high=72.0, ts="t"):
     return {
         "ticker": ticker, "station": station, "date": date, "side": side,
         "ask_cents": ask_cents, "is_next_day": is_next_day,
-        "bracket_low": bracket_low, "bracket_high": bracket_high, "ts": "t",
+        "bracket_low": bracket_low, "bracket_high": bracket_high, "ts": ts,
     }
 
 
@@ -591,3 +591,91 @@ class TestDailyHealthReportWiring:
         lines, flags = daily_health_report._build_favourite_rule_status(None, None)
         assert flags == {}
         assert "H4 Favourite Rule Forward Test" in "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Issue #1572: lookback window fix (entries before T0 boundary are excluded)
+# ---------------------------------------------------------------------------
+
+class TestLookbackWindowFix:
+    def test_filter_entries_since_boundary_excludes_before_boundary(self):
+        # A ticker that qualifies before the boundary but is polled after
+        # should be excluded (issue #1572)
+        from src.scripts.favourite_rule_eval import _filter_entries_since_boundary
+
+        entries = [
+            _entry(ticker="0xbefore", ts="2026-11-24T00:30:00+00:00"),  # before boundary
+            _entry(ticker="0xafter", ts="2026-11-24T01:00:00+00:00"),   # at or after boundary
+            _entry(ticker="0xlater", ts="2026-11-24T02:00:00+00:00"),   # after boundary
+        ]
+        boundary = "2026-11-24T01:00:00+00:00"
+        filtered = _filter_entries_since_boundary(entries, boundary)
+
+        assert len(filtered) == 2
+        assert {e["ticker"] for e in filtered} == {"0xafter", "0xlater"}
+        assert filtered[0]["ts"] == "2026-11-24T01:00:00+00:00"
+
+    def test_load_snapshots_with_lookback_days(self, tmp_path):
+        # Snapshots loaded with lookback_days should include data from
+        # before the nominal 'since' boundary
+        base = tmp_path / "snapshots.jsonl"
+
+        # Create snapshots: one before the boundary, two after
+        rows = [
+            _snap(ticker="0xbefore", ts="2026-11-23T22:00:00+00:00"),
+            _snap(ticker="0xafter1", ts="2026-11-24T01:00:00+00:00"),
+            _snap(ticker="0xafter2", ts="2026-11-24T02:00:00+00:00"),
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+        # Load without lookback: should only get snapshots at/after since
+        rows_no_lookback = load_snapshots(
+            since="2026-11-24T00:00:00+00:00",
+            until="2026-11-24T03:00:00+00:00",
+            base=base,
+            lookback_days=0,
+        )
+        assert len(rows_no_lookback) == 2
+        assert {r["ticker"] for r in rows_no_lookback} == {"0xafter1", "0xafter2"}
+
+        # Load with lookback: should get all snapshots including before
+        rows_with_lookback = load_snapshots(
+            since="2026-11-24T00:00:00+00:00",
+            until="2026-11-24T03:00:00+00:00",
+            base=base,
+            lookback_days=1,
+        )
+        assert len(rows_with_lookback) == 3
+        assert {r["ticker"] for r in rows_with_lookback} == {"0xbefore", "0xafter1", "0xafter2"}
+
+    def test_evaluate_with_lookback_excludes_early_qualified_tickers(self, tmp_path):
+        # Integration test: evaluate() should exclude a market that first
+        # qualified before 'since' even if it's in the snapshots
+        base = tmp_path / "snapshots.jsonl"
+
+        rows = [
+            # Market A qualifies before the boundary (at 00:30)
+            _snap(ticker="0xa_early_qual", ts="2026-11-24T00:30:00+00:00",
+                  yes_ask=85, no_ask=15),
+            # Market B qualifies after the boundary (at 01:00)
+            _snap(ticker="0xb_late_qual", ts="2026-11-24T01:00:00+00:00",
+                  yes_ask=90, no_ask=10),
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+        cache_path = tmp_path / "gamma_resolution_cache.v2.json"
+        cache_path.write_text(json.dumps({"0xa_early_qual": True, "0xb_late_qual": True}))
+
+        result = evaluate(
+            since="2026-11-24T01:00:00+00:00",
+            db_path=None,
+            snapshot_base=base,
+            gamma_cache_path=cache_path,
+            n_resamples=200,
+        )
+
+        # Only market B should be in the entries (market A is excluded)
+        for rk in (ENTRY_RULE_EVERY_POLL, ENTRY_RULE_HOURLY):
+            r = result["rules"][rk]
+            assert r["n_entries"] == 1
+            assert r["n_resolved"] == 1
