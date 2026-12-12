@@ -2260,30 +2260,56 @@ class Database:
             self._conn.commit()
             return cur.lastrowid if cur.rowcount else None
 
-    def fav_pilot_entries_count_city_day(self, station: str, market_date: str) -> int:
+    def fav_pilot_entries_count_city_day(self, station: str, market_date: str, mode: "str | None" = None) -> int:
         """Count ``entered`` pilot decisions for ``(station, market_date)``
-        -- the ``cap_city_day`` gate, checked first."""
+        -- the ``cap_city_day`` gate, checked first.
+
+        Issue #1574: when *mode* is provided, filters by mode so paper and
+        live entries compete only within their own mode's cap, not across
+        modes. If *mode* is None (the default), counts all modes (the original
+        behavior, for backward compatibility with existing code).
+        """
         with self._lock:
-            cur = self._conn.execute(
-                "SELECT COUNT(*) FROM fav_pilot_orders "
-                "WHERE decision='entered' AND station=? AND market_date=?",
-                (station, market_date),
-            )
+            if mode is None:
+                cur = self._conn.execute(
+                    "SELECT COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='entered' AND station=? AND market_date=?",
+                    (station, market_date),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='entered' AND station=? AND market_date=? AND mode=?",
+                    (station, market_date, mode),
+                )
             return cur.fetchone()[0]
 
-    def fav_pilot_entries_count_day(self, decided_date: str) -> int:
+    def fav_pilot_entries_count_day(self, decided_date: str, mode: "str | None" = None) -> int:
         """Count ``entered`` pilot decisions whose ``decided_at`` falls on
         *decided_date* (``YYYY-MM-DD``, UTC) -- the ``cap_daily`` gate,
-        checked second."""
+        checked second.
+
+        Issue #1574: when *mode* is provided, filters by mode so paper and
+        live entries compete only within their own mode's cap, not across
+        modes. If *mode* is None (the default), counts all modes (the original
+        behavior, for backward compatibility with existing code).
+        """
         with self._lock:
-            cur = self._conn.execute(
-                "SELECT COUNT(*) FROM fav_pilot_orders "
-                "WHERE decision='entered' AND substr(decided_at,1,10)=?",
-                (decided_date,),
-            )
+            if mode is None:
+                cur = self._conn.execute(
+                    "SELECT COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='entered' AND substr(decided_at,1,10)=?",
+                    (decided_date,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT COUNT(*) FROM fav_pilot_orders "
+                    "WHERE decision='entered' AND substr(decided_at,1,10)=? AND mode=?",
+                    (decided_date, mode),
+                )
             return cur.fetchone()[0]
 
-    def fav_pilot_open_exposure_usd(self, max_slippage_cents: int = 0) -> float:
+    def fav_pilot_open_exposure_usd(self, max_slippage_cents: int = 0, mode: "str | None" = None) -> float:
         """Sum the ACTUAL filled stake of every ``entered`` pilot row not
         yet settled -- the ``cap_exposure`` gate, checked third.
 
@@ -2313,19 +2339,37 @@ class Database:
         ``quoted_ask_cents + max_slippage_cents``. *max_slippage_cents*
         should be the caller's current ``FAV_PILOT_MAX_SLIPPAGE_CENTS``
         (defaults to 0, matching that key's own default).
+
+        Issue #1574: when *mode* is provided, filters by mode so paper and
+        live entries compete only within their own mode's cap, not across
+        modes. If *mode* is None (the default), sums all modes (the original
+        behavior, for backward compatibility with existing code).
         """
         with self._lock:
-            cur = self._conn.execute(
-                "SELECT COALESCE(SUM("
-                "CASE "
-                "WHEN status='unknown' THEN stake_usd "
-                "WHEN COALESCE(filled_contracts, 0) > 0 AND avg_fill_price_cents IS NULL "
-                "THEN filled_contracts * (quoted_ask_cents + ?) / 100.0 "
-                "ELSE COALESCE(filled_contracts, 0) * COALESCE(avg_fill_price_cents, 0) / 100.0 "
-                "END), 0) "
-                "FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL",
-                (max_slippage_cents,),
-            )
+            if mode is None:
+                cur = self._conn.execute(
+                    "SELECT COALESCE(SUM("
+                    "CASE "
+                    "WHEN status='unknown' THEN stake_usd "
+                    "WHEN COALESCE(filled_contracts, 0) > 0 AND avg_fill_price_cents IS NULL "
+                    "THEN filled_contracts * (quoted_ask_cents + ?) / 100.0 "
+                    "ELSE COALESCE(filled_contracts, 0) * COALESCE(avg_fill_price_cents, 0) / 100.0 "
+                    "END), 0) "
+                    "FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL",
+                    (max_slippage_cents,),
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT COALESCE(SUM("
+                    "CASE "
+                    "WHEN status='unknown' THEN stake_usd "
+                    "WHEN COALESCE(filled_contracts, 0) > 0 AND avg_fill_price_cents IS NULL "
+                    "THEN filled_contracts * (quoted_ask_cents + ?) / 100.0 "
+                    "ELSE COALESCE(filled_contracts, 0) * COALESCE(avg_fill_price_cents, 0) / 100.0 "
+                    "END), 0) "
+                    "FROM fav_pilot_orders WHERE decision='entered' AND settled_at IS NULL AND mode=?",
+                    (max_slippage_cents, mode),
+                )
             return float(cur.fetchone()[0])
 
     def fav_pilot_live_token_ids(self) -> set:

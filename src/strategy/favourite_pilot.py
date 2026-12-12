@@ -603,11 +603,11 @@ def _run_favourite_pilot(
         token_id = row.get("yes_token_id") if side == "YES" else row.get("no_token_id")
 
         skip_reason = None
-        if db.fav_pilot_entries_count_city_day(station, market_date) >= max_per_city_day:
+        if db.fav_pilot_entries_count_city_day(station, market_date, mode) >= max_per_city_day:
             skip_reason = CAP_CITY_DAY
-        elif db.fav_pilot_entries_count_day(decided_date) >= max_per_day:
+        elif db.fav_pilot_entries_count_day(decided_date, mode) >= max_per_day:
             skip_reason = CAP_DAILY
-        elif db.fav_pilot_open_exposure_usd(max_slippage_cents) + stake_usd > max_open_exposure:
+        elif db.fav_pilot_open_exposure_usd(max_slippage_cents, mode) + stake_usd > max_open_exposure:
             skip_reason = CAP_EXPOSURE
         elif live_execution and _main_book_overlap(db, station, ticker, side, market_date, token_id):
             # Amended 2026-12-06 (#1562 review, point 3): never enter a
@@ -1256,7 +1256,7 @@ def section(db, today) -> "tuple[list[str], dict]":
         max_slippage_cents = int(
             live.get("FAV_PILOT_MAX_SLIPPAGE_CENTS", CONFIG_DEFAULTS["FAV_PILOT_MAX_SLIPPAGE_CENTS"])
         )
-        open_exposure = db.fav_pilot_open_exposure_usd(max_slippage_cents)
+        open_exposure = db.fav_pilot_open_exposure_usd(max_slippage_cents, mode)
         max_open_exposure = float(
             live.get("FAV_PILOT_MAX_OPEN_EXPOSURE_USD", CONFIG_DEFAULTS["FAV_PILOT_MAX_OPEN_EXPOSURE_USD"])
         )
