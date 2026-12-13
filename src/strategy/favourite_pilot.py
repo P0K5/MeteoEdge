@@ -63,7 +63,10 @@ order and after every settle run; tripping it sets ``FAV_PILOT_MODE=off``,
 records ``FAV_PILOT_KILL_SWITCH_TRIPPED_AT``/``_REASON`` in ``bot_config``,
 and writes a ``guardrail_events`` row. A second, independent kill switch
 (issue #1576) trips on ``CONSECUTIVE_REJECTION_LIMIT`` (3) consecutive
-``rejected``/``error`` live order outcomes in one poll, using the same
+``rejected``/``error`` live order outcomes -- persisted across polls via
+``db.fav_pilot_live_trailing_rejections()`` (not an in-process counter:
+the 2026-12-12 incident's orders arrived 1-2 per poll, hours apart, so a
+per-poll counter would never reach the threshold), using the same
 ``bot_config``/``guardrail_events`` mechanism -- this catches the
 2026-12-12 incident (every order rejected by the exchange, zero realized
 PnL impact) that the loss-based switch cannot. Pilot live positions are isolated
@@ -306,6 +309,12 @@ def _trip_kill_switch(db, now_iso: str, reason: str, value: float, threshold: fl
 def _maybe_trip_consecutive_rejection_kill_switch(db, now_iso: str, consecutive_count: int) -> bool:
     """Trip the kill switch if ``consecutive_count`` live pilot orders in a
     row have come back ``rejected``/``error`` (issue #1576).
+
+    ``consecutive_count`` comes from ``db.fav_pilot_live_trailing_rejections()``
+    -- a persisted, cross-poll count, not an in-process counter (amended
+    per PM review: the real incident's orders arrived 1-2 per poll, hours
+    apart, so an in-process counter reset every poll would never reach the
+    trip threshold).
 
     Independent of ``_maybe_trip_kill_switch``'s daily realized-loss check
     above -- a string of rejected orders costs zero realized PnL (no funds
@@ -621,9 +630,6 @@ def _run_favourite_pilot(
 
     decided_tickers = db.fav_pilot_decided_tickers()
     kill_switch_tripped = False
-    #: Issue #1576: consecutive rejected/error live orders THIS poll --
-    #: reset on any other outcome (filled/partial/unfilled/unknown).
-    consecutive_rejections = 0
 
     for row in snapshots:
         if live_execution and kill_switch_tripped:
@@ -693,6 +699,7 @@ def _run_favourite_pilot(
             requested_contracts=requested_contracts,
         )
 
+        live_order_attempted = False
         if skip_reason is None and not live_execution:
             filled_contracts = requested_contracts
             fee_usd = (
@@ -718,22 +725,29 @@ def _run_favourite_pilot(
             else:
                 kwargs.update(live_result)
                 # Issue #1576: a real order was attempted (not just a cap/
-                # pre-trade skip) -- track consecutive rejected/error
-                # outcomes independently of the daily realized-loss switch
-                # above (a rejected order costs zero realized PnL, so that
-                # switch alone can never catch a string of rejections).
-                if live_result.get("status") in ("rejected", "error"):
-                    consecutive_rejections += 1
-                    if _maybe_trip_consecutive_rejection_kill_switch(db, decided_at, consecutive_rejections):
-                        kill_switch_tripped = True  # takes effect from the NEXT row -- this one still records below
-                else:
-                    consecutive_rejections = 0
+                # pre-trade skip) -- the consecutive-rejection check below
+                # (after this row is recorded) only applies to these.
+                live_order_attempted = True
 
         db.insert_fav_pilot_order(**kwargs)
         # Keep this poll's own view in sync -- guards against a duplicate
         # snapshot row for the same ticker within one poll (not expected
         # from scan_markets, but cheap to guard against).
         decided_tickers.add(ticker)
+
+        if live_order_attempted:
+            # Issue #1576 (amended per PM review): the real 2026-12-12
+            # incident's orders arrived 1-2 per poll, hours apart -- an
+            # in-process counter reset every poll (or every process
+            # restart) would never reach the trip threshold. Query the
+            # persisted trailing run instead, AFTER this row is recorded
+            # so it counts toward its own streak. Independent of the daily
+            # realized-loss switch above (a rejected order costs zero
+            # realized PnL, so that switch alone can never catch a string
+            # of rejections).
+            trailing_rejections = db.fav_pilot_live_trailing_rejections()
+            if _maybe_trip_consecutive_rejection_kill_switch(db, decided_at, trailing_rejections):
+                kill_switch_tripped = True  # takes effect from the NEXT row -- this one is already recorded
 
 
 #: Batch size for the direct Gamma outcome fetch below (issue #1567, PM
