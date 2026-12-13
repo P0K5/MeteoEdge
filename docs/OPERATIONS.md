@@ -1491,6 +1491,28 @@ flipping it on continuously, either restrict token collection further to legs at
 (~74% of rows per issue #1076) or reduce book-capture poll frequency independently of the main
 scan cadence. No production-enable decision has been made as of this writing.
 
+**H4-zone order-book capture (issue #1579) -- always on, independent of
+`ENABLE_CLOB_ENRICHMENT`.** The flag above has always defaulted off, so the
+fields it documents were never actually populated in production (0 rows,
+Oct-Dec 2026) -- #1545's H4 forward test was measured against the Gamma
+displayed/mid price (`yes_ask`/`no_ask`), never a real book. This issue adds
+a second, always-on populator for the same `yes_bid_levels`/`yes_ask_levels`/
+`no_bid_levels`/`no_ask_levels`/`yes_book_status`/`no_book_status` fields
+(on `logs/snapshots.*.jsonl` and `logs/bracket_evals.*.jsonl`, same as
+above), bounded to brackets whose displayed ask on either side is in
+`[75, 99]` cents -- the band the H4 rule actually trades -- so the extra
+cost is one batched `POST https://clob.polymarket.com/books` request per
+poll (public endpoint, no auth), never a per-bracket fetch. It never
+overwrites a side `ENABLE_CLOB_ENRICHMENT` already populated, never touches
+`yes_ask`/`no_ask`/`yes_price_raw`/`no_price_raw`, and never fails or slows
+a poll: any error (timeout, non-2xx, malformed response) is recorded as
+`book_status="error"` and the poll continues. Levels here are top 5 (not
+top 3) per side, and `book_status` uses `"ok"`/`"empty"`/`"error"` (distinct
+from `ENABLE_CLOB_ENRICHMENT`'s own `"ok"`/`"empty_book"`/`"fetch_failed"`
+vocabulary above -- the two populators are independent code paths that
+happen to share field names). See `enrich_h4_zone_book_levels()` in
+`src/strategy/scanner.py`.
+
 ---
 
 ## Run Modes

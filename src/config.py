@@ -499,6 +499,13 @@ SHADOW_STATIONS_NO: "set[str]" = {
 HTTP_TIMEOUT_SECONDS = 15
 USER_AGENT = "MeteoEdge/1.0 (Polymarket weather-arbitrage research bot; contact: andre.freixo.santos@gmail.com)"
 
+# Timeout for the single batched POST /books order-book request (issue
+# #1579) -- deliberately much shorter than HTTP_TIMEOUT_SECONDS above: this
+# call must never noticeably slow a poll, so a slow/unresponsive CLOB
+# should fail fast (book_status='error') rather than hold up the rest of
+# the poll loop.
+CLOB_BOOKS_BATCH_TIMEOUT_SECONDS = 5
+
 # Optional: enrich market prices with live CLOB orderbook data per bracket.
 # Adds ~2 API calls per matched bracket per poll. Off by default to keep polls fast;
 # `outcomePrices` from Gamma is usually within 1¢ of the live mid for liquid markets.
