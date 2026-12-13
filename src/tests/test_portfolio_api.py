@@ -192,33 +192,46 @@ class TestPortfolioEndpoint:
 # ---------------------------------------------------------------------------
 
 class TestPortfolioClobClientReuse:
-    """Only one CLOB client should be constructed per /api/portfolio request,
-    and it must be the same instance handed to both the positions fetch and
-    the cash fetch."""
+    """Only one client of each kind should be constructed per
+    /api/portfolio request (issue #813), and each must be the same
+    instance handed to its own fetch.
 
-    def test_builds_clob_client_once_and_shares_it(self):
+    Issue #1576 amendment: the positions fetch's midpoint lookups still use
+    the legacy ``py_clob_client_v2`` client, while the cash fetch
+    (``LiveTrader.get_usdc_balance()``) now uses the new ``polymarket-
+    client`` ``SecureClient`` -- two different, mutually-incompatible
+    client types, so each fetch gets its OWN single client, not one client
+    shared across both (the #813 single-shared-client invariant no longer
+    holds once the two fetches stopped being able to use the same client
+    type; each individual fetch is still built exactly once)."""
+
+    def test_builds_each_client_once_and_passes_it_to_its_own_fetch(self):
         from src.dashboard import api
 
-        sentinel_client = object()
+        sentinel_legacy_client = object()
+        sentinel_secure_client = object()
         pos_mock = MagicMock(return_value=([], []))
         cash_mock = MagicMock(return_value=10.0)
 
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
              patch("src.execution.auth.get_clob_client",
-                   return_value=sentinel_client) as mock_get_client:
+                   return_value=sentinel_legacy_client) as mock_get_clob_client, \
+             patch("src.execution.auth.get_secure_client",
+                   return_value=sentinel_secure_client) as mock_get_secure_client:
             client = TestClient(api.app)
             resp = client.get("/api/portfolio")
 
         assert resp.status_code == 200
-        assert mock_get_client.call_count == 1
-        pos_mock.assert_called_once_with(sentinel_client)
-        cash_mock.assert_called_once_with(sentinel_client)
+        assert mock_get_clob_client.call_count == 1
+        assert mock_get_secure_client.call_count == 1
+        pos_mock.assert_called_once_with(sentinel_legacy_client)
+        cash_mock.assert_called_once_with(sentinel_secure_client)
 
     def test_client_init_failure_falls_back_to_none_for_both_fetches(self):
-        """No behavior-shape change: if building the shared client fails,
-        both fetches still run (with client=None) and each is responsible
-        for its own fallback, exactly as before #813."""
+        """No behavior-shape change: if building either client fails, both
+        fetches still run (with client=None) and each is responsible for
+        its own fallback, exactly as before #813/#1576."""
         from src.dashboard import api
 
         pos_mock = MagicMock(return_value=([], []))
@@ -227,6 +240,8 @@ class TestPortfolioClobClientReuse:
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
              patch("src.execution.auth.get_clob_client",
+                   side_effect=RuntimeError("missing creds")), \
+             patch("src.execution.auth.get_secure_client",
                    side_effect=RuntimeError("missing creds")):
             client = TestClient(api.app)
             resp = client.get("/api/portfolio")
@@ -253,7 +268,8 @@ class TestPortfolioConcurrency:
 
         with patch.object(api, "_positions_from_wallet", side_effect=slow_positions), \
              patch.object(api, "_cash_usdc", side_effect=slow_cash), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             start = time.monotonic()
             resp = client.get("/api/portfolio")
@@ -277,7 +293,7 @@ class TestCashUsdcClientReuse:
 
         with patch("src.execution.live_trader.LiveTrader",
                    return_value=mock_trader) as mock_lt, \
-             patch("src.execution.auth.get_clob_client") as mock_get_client:
+             patch("src.execution.auth.get_secure_client") as mock_get_client:
             result = api._cash_usdc(mock_client)
 
         assert result == 7.5
@@ -286,7 +302,12 @@ class TestCashUsdcClientReuse:
 
     def test_builds_own_client_when_none_provided(self):
         """Backward compatible: calling _cash_usdc() with no args (e.g. from
-        existing tests/callers) still builds its own client."""
+        existing tests/callers) still builds its own client.
+
+        Issue #1576: that "own client" is now the new polymarket-client
+        ``SecureClient`` (``get_secure_client()``), not the legacy
+        ``py_clob_client_v2`` client -- ``get_usdc_balance()`` calls the
+        new SDK's ``get_balance_allowance(asset_type=...)`` shape."""
         from src.dashboard import api
 
         mock_client = object()
@@ -295,7 +316,7 @@ class TestCashUsdcClientReuse:
 
         with patch("src.execution.live_trader.LiveTrader",
                    return_value=mock_trader) as mock_lt, \
-             patch("src.execution.auth.get_clob_client",
+             patch("src.execution.auth.get_secure_client",
                    return_value=mock_client) as mock_get_client:
             result = api._cash_usdc()
 
@@ -695,7 +716,8 @@ class TestPortfolioCache:
 
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             resp1 = client.get("/api/portfolio")
             resp2 = client.get("/api/portfolio")
@@ -715,7 +737,8 @@ class TestPortfolioCache:
 
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             resp1 = client.get("/api/portfolio")
             # Simulate TTL expiry without sleeping in the test.
@@ -738,7 +761,8 @@ class TestPortfolioCache:
 
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             resp1 = client.get("/api/portfolio")
             resp2 = client.get("/api/portfolio")
@@ -758,7 +782,8 @@ class TestPortfolioCache:
 
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             client.get("/api/portfolio")
 
@@ -794,7 +819,8 @@ class TestPortfolioHistoryDecoupling:
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_closed_positions_from_jsonl_and_db", history_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             resp = client.get("/api/portfolio")
 
@@ -828,7 +854,8 @@ class TestPortfolioHistoryDecoupling:
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_closed_positions_from_jsonl_and_db", history_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             resp = client.get("/api/portfolio")
 
@@ -850,7 +877,8 @@ class TestPortfolioHistoryDecoupling:
         with patch.object(api, "_positions_from_wallet", pos_mock), \
              patch.object(api, "_closed_positions_from_jsonl_and_db", history_mock), \
              patch.object(api, "_cash_usdc", cash_mock), \
-             patch("src.execution.auth.get_clob_client", return_value=MagicMock()):
+             patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+             patch("src.execution.auth.get_secure_client", return_value=MagicMock()):
             client = TestClient(api.app)
             resp = client.get("/api/portfolio")
 

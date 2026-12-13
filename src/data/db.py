@@ -2426,6 +2426,41 @@ class Database:
             )
             return float(cur.fetchone()[0])
 
+    def fav_pilot_live_trailing_rejections(self) -> int:
+        """Count the trailing run of ``mode='live' decision='entered'``
+        rows, most-recent first (``decided_at DESC``, ``id DESC`` as the
+        tie-break), whose ``status`` is ``'rejected'`` or ``'error'`` --
+        stops counting at the first row with any other status (issue
+        #1576's consecutive-rejection kill switch).
+
+        Deliberately a persisted, cross-poll count rather than an
+        in-process counter: the 2026-12-12 incident's live orders arrived
+        1-2 per poll, hours apart -- a counter reset every poll (or every
+        process restart) would never reach the trip threshold. Paper rows
+        (``mode='paper'``) and skipped decisions (caps, no token id,
+        insufficient balance, ...) never reached the exchange and are
+        excluded entirely by the ``mode='live' AND decision='entered'``
+        filter -- only rows that actually attempted a live order count.
+
+        The ``LIMIT`` is a generous bound (well above the kill switch's own
+        trip threshold) so this stays cheap regardless of total pilot
+        history -- it is never expected to need more than a handful of
+        rows to find a non-matching status.
+        """
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT status FROM fav_pilot_orders "
+                "WHERE mode='live' AND decision='entered' "
+                "ORDER BY decided_at DESC, id DESC LIMIT 50"
+            )
+            count = 0
+            for (status,) in cur.fetchall():
+                if status in ("rejected", "error"):
+                    count += 1
+                else:
+                    break
+            return count
+
     def fav_pilot_unknown_live_orders(self) -> list[dict]:
         """Return every ``mode='live' decision='entered' status='unknown'``
         row -- issue #1554's per-poll reconciliation target (amended

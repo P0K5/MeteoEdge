@@ -1692,7 +1692,7 @@ class TestSellPositionEndpoint:
             "status": "sold", "order_id": "sell-x", "sell_price_cents": 90,
             "shares": 6.25, "pnl": 0.62,
         }
-        with patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+        with patch("src.execution.auth.get_secure_client", return_value=MagicMock()), \
              patch("src.dashboard.api.LiveTrader", return_value=MagicMock()), \
              patch.object(dash_api.order_manager, "manual_sell_position",
                           return_value=sell_result) as msp:
@@ -1708,7 +1708,7 @@ class TestSellPositionEndpoint:
     def test_sell_no_fill_returns_200(self, client):
         from unittest.mock import MagicMock
         dash_api._db = MagicMock()
-        with patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+        with patch("src.execution.auth.get_secure_client", return_value=MagicMock()), \
              patch("src.dashboard.api.LiveTrader", return_value=MagicMock()), \
              patch.object(dash_api.order_manager, "manual_sell_position",
                           return_value={"status": "no_fill", "detail": "retry"}):
@@ -1719,7 +1719,7 @@ class TestSellPositionEndpoint:
     def test_sell_not_found_returns_404(self, client):
         from unittest.mock import MagicMock
         dash_api._db = MagicMock()
-        with patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+        with patch("src.execution.auth.get_secure_client", return_value=MagicMock()), \
              patch("src.dashboard.api.LiveTrader", return_value=MagicMock()), \
              patch.object(dash_api.order_manager, "manual_sell_position",
                           return_value={"status": "not_found", "detail": "gone"}):
@@ -1729,7 +1729,7 @@ class TestSellPositionEndpoint:
     def test_sell_already_sold_returns_409(self, client):
         from unittest.mock import MagicMock
         dash_api._db = MagicMock()
-        with patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+        with patch("src.execution.auth.get_secure_client", return_value=MagicMock()), \
              patch("src.dashboard.api.LiveTrader", return_value=MagicMock()), \
              patch.object(dash_api.order_manager, "manual_sell_position",
                           return_value={"status": "already_sold", "detail": "dup"}):
@@ -1752,7 +1752,7 @@ class TestSellPositionEndpoint:
             "status": "sold", "order_id": "sell-x", "sell_price_cents": 90,
             "shares": 6.25, "pnl": 0.62,
         }
-        with patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+        with patch("src.execution.auth.get_secure_client", return_value=MagicMock()), \
              patch("src.dashboard.api.LiveTrader", return_value=MagicMock()), \
              patch.object(dash_api.order_manager, "manual_sell_position",
                           return_value=sell_result):
@@ -1769,7 +1769,7 @@ class TestSellPositionEndpoint:
         cached_ts = time.monotonic()
         dash_api._portfolio_cache["ts"] = cached_ts
         dash_api._portfolio_cache["data"] = "still-fresh-portfolio"
-        with patch("src.execution.auth.get_clob_client", return_value=MagicMock()), \
+        with patch("src.execution.auth.get_secure_client", return_value=MagicMock()), \
              patch("src.dashboard.api.LiveTrader", return_value=MagicMock()), \
              patch.object(dash_api.order_manager, "manual_sell_position",
                           return_value={"status": "no_fill", "detail": "retry"}):

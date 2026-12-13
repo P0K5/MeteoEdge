@@ -1113,16 +1113,23 @@ def _market_question(condition_id: str) -> str:
 def _cash_usdc(client=None) -> float:
     """Fetch the live USDC balance.
 
-    Accepts an already-constructed CLOB *client* (issue #813) so callers that
-    already built one for this request — e.g. ``portfolio()`` — don't pay for
-    a second ``get_clob_client()`` construction. Falls back to building its
-    own when called standalone (unchanged behavior for other callers/tests).
+    Accepts an already-constructed client (issue #813) so a caller that
+    already built one for this request -- e.g. ``portfolio()`` -- doesn't
+    pay for a second construction. Falls back to building its own when
+    called standalone (unchanged behavior for other callers/tests).
+
+    Issue #1576: ``LiveTrader.get_usdc_balance()`` now calls the new
+    ``polymarket-client`` ``SecureClient`` (``get_secure_client()``), not
+    the legacy ``py_clob_client_v2`` ``ClobClient`` -- *client* must be a
+    ``SecureClient`` (or a test double shaped like one), never the legacy
+    client ``_positions_from_wallet()`` still uses for its own read-only
+    midpoint lookups.
     """
     try:
         from src.execution.live_trader import LiveTrader
         if client is None:
-            from src.execution.auth import get_clob_client
-            client = get_clob_client()
+            from src.execution.auth import get_secure_client
+            client = get_secure_client()
         return LiveTrader(client).get_usdc_balance()
     except Exception:
         logger.warning("Could not fetch USDC balance — returning 0.0")
@@ -1551,25 +1558,38 @@ def portfolio() -> PortfolioOut:
     if cached["data"] is not None and (now - cached["ts"]) < _PORTFOLIO_CACHE_TTL:
         return cached["data"]
 
-    # Issue #813: build the authenticated CLOB client once per request and
-    # hand it to both the positions fetch and the cash fetch below, instead
-    # of each independently constructing (and authenticating) its own.
-    from src.execution.auth import get_clob_client
+    # Issue #813: build the authenticated client(s) once per request instead
+    # of each fetch independently constructing (and authenticating) its own.
+    #
+    # Issue #1576 amendment: the positions fetch's midpoint lookups still use
+    # the legacy py_clob_client_v2 ``ClobClient`` (an unmigrated read path),
+    # while the cash fetch now calls the new polymarket-client
+    # ``SecureClient`` (``LiveTrader.get_usdc_balance()``) -- these are two
+    # different, mutually-incompatible client types, so each fetch now
+    # builds its own (the #813 single-shared-client optimization no longer
+    # applies across the two; each individual fetch is still built once,
+    # not duplicated within itself).
+    from src.execution.auth import get_clob_client, get_secure_client
     try:
         client = get_clob_client()
     except Exception as e:
-        # Deterministic given the same env/config, so letting each fetch
+        # Deterministic given the same env/config, so letting the fetch
         # retry its own construction below reproduces the pre-#813 fallback
         # behavior exactly -- it just costs the (rare, mis-configured-deploy)
         # failure path a couple of extra attempts instead of the happy path.
-        logger.warning("CLOB client init failed (%s) — positions/cash fetch will retry independently", e)
+        logger.warning("CLOB client init failed (%s) — positions fetch will retry independently", e)
         client = None
+    try:
+        secure_client = get_secure_client()
+    except Exception as e:
+        logger.warning("Secure client init failed (%s) — cash fetch will retry independently", e)
+        secure_client = None
 
     # The USDC balance fetch has no dependency on the wallet-position fetch
     # (or vice versa) -- run them concurrently rather than sequentially.
     with ThreadPoolExecutor(max_workers=2) as ex:
         pos_future = ex.submit(_positions_from_wallet, client)
-        cash_future = ex.submit(_cash_usdc, client)
+        cash_future = ex.submit(_cash_usdc, secure_client)
         positions_fetch_failed = False
         try:
             open_pos, closed_pos = pos_future.result()
@@ -1652,8 +1672,10 @@ def sell_position(token_id: str) -> SellPositionOut:
         raise HTTPException(status_code=503, detail="Database not initialised")
 
     try:
-        from src.execution.auth import get_clob_client
-        trader = LiveTrader(get_clob_client(), _db)
+        # Issue #1576: sell_position_immediate()/cancel_order()/get_order()
+        # all go through the new polymarket-client SecureClient now.
+        from src.execution.auth import get_secure_client
+        trader = LiveTrader(get_secure_client(), _db)
     except Exception as e:
         logger.error("[manual-sell] trading client unavailable: %s", e)
         raise HTTPException(status_code=503, detail="Trading client unavailable")

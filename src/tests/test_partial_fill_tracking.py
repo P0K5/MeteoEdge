@@ -1,20 +1,17 @@
-"""Tests for stop-loss IOC partial fill tracking (#204)."""
-import sys
-from types import ModuleType
-from unittest.mock import MagicMock, patch, call
+"""Tests for stop-loss IOC partial fill tracking (#204).
+
+Migrated to polymarket-client mock shapes by issue #1576.
+"""
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-# Stub py_clob_client_v2 for the test environment.
-_clob_stub = ModuleType("py_clob_client_v2")
-_clob_stub.ClobClient = MagicMock  # type: ignore[attr-defined]
-_clob_types_stub = ModuleType("py_clob_client_v2.clob_types")
-for _name in ("AssetType", "BalanceAllowanceParams", "CreateOrderOptions", "OrderArgs", "OrderPayload", "OrderType", "TradeParams"):
-    setattr(_clob_types_stub, _name, MagicMock)
-sys.modules.setdefault("py_clob_client_v2", _clob_stub)
-sys.modules.setdefault("py_clob_client_v2.clob_types", _clob_types_stub)
-
 from src.execution.live_trader import LiveTrader
+
+
+def _accepted(order_id, status="live"):
+    return SimpleNamespace(ok=True, order_id=order_id, status=status)
 
 
 def _make_trader():
@@ -31,8 +28,9 @@ class TestGetOrderFillSize:
 
     def test_returns_size_matched_field(self):
         trader = _make_trader()
-        trader.client.get_order.return_value = {"status": "live", "size_matched": "3.5"}
+        trader.client.get_order.return_value = SimpleNamespace(status="live", size_matched="3.5")
         assert trader.get_order_fill_size("ord-001") == pytest.approx(3.5)
+        trader.client.get_order.assert_called_once_with(order_id="ord-001")
 
     def test_returns_zero_on_api_error(self):
         trader = _make_trader()
@@ -41,8 +39,23 @@ class TestGetOrderFillSize:
 
     def test_returns_zero_when_no_fill_field(self):
         trader = _make_trader()
-        trader.client.get_order.return_value = {"status": "live"}
+        trader.client.get_order.return_value = SimpleNamespace(status="live", size_matched=None)
         assert trader.get_order_fill_size("ord-003") == 0.0
+
+
+def _trade(id, taker_order_id, size, price, status="CONFIRMED", trader_side="TAKER", maker_orders=()):
+    return SimpleNamespace(
+        id=id, taker_order_id=taker_order_id, size=size, price=price,
+        status=status, trader_side=trader_side, maker_orders=maker_orders,
+    )
+
+
+def _maker_order(order_id, matched_amount, price):
+    return SimpleNamespace(order_id=order_id, matched_amount=matched_amount, price=price)
+
+
+def _page(items):
+    return SimpleNamespace(items=items)
 
 
 class TestGetOrderFillCostUsd:
@@ -50,23 +63,24 @@ class TestGetOrderFillCostUsd:
     authority, replacing the `filled_shares * placed_price` approximation
     (#1336) which overstates cost whenever a GTC BUY crosses the spread at
     a better price, or part of an off-chain CLOB match fails on-chain
-    settlement."""
+    settlement. Issue #1576: migrated to ``list_account_trades``."""
 
     def test_sums_size_times_price_across_multiple_trades(self):
         """Multi-leg fill: an order matched via two separate trades, both
         as the taker (crossed the spread, took resting liquidity)."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-1", "trade-2"],
-        }
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-1", "trade-2"],
+        )
 
-        def _get_trades(params, only_first_page=True):
-            return {
-                "trade-1": [{"id": "trade-1", "taker_order_id": "ord-full", "size": "5.0", "price": "0.22", "status": "CONFIRMED"}],
-                "trade-2": [{"id": "trade-2", "taker_order_id": "ord-full", "size": "3.11", "price": "0.22", "status": "CONFIRMED"}],
-            }[params.id]
+        def _list_account_trades(id):
+            pages = {
+                "trade-1": [_trade("trade-1", "ord-full", "5.0", "0.22")],
+                "trade-2": [_trade("trade-2", "ord-full", "3.11", "0.22")],
+            }
+            return SimpleNamespace(first_page=lambda: _page(pages[id]))
 
-        trader.client.get_trades.side_effect = _get_trades
+        trader.client.list_account_trades.side_effect = _list_account_trades
         # 5.0*0.22 + 3.11*0.22 = 1.1 + 0.6842 = 1.7842
         assert trader.get_order_fill_cost_usd("ord-full") == pytest.approx(1.7842)
 
@@ -74,42 +88,43 @@ class TestGetOrderFillCostUsd:
         """A single trade matched far better than the placed limit -- the
         whole point of #1341: this must reflect the trade's OWN price."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-1"],
-        }
-        trader.client.get_trades.return_value = [
-            {"id": "trade-1", "taker_order_id": "ord-x", "size": "8.11", "price": "0.22", "status": "MATCHED"},
-        ]
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-1"],
+        )
+        trader.client.list_account_trades.return_value = SimpleNamespace(
+            first_page=lambda: _page([_trade("trade-1", "ord-x", "8.11", "0.22", status="MATCHED")]),
+        )
         # Placed limit was 0.37 (not passed to this method at all) --
         # actual cost must be 8.11 * 0.22, never 8.11 * 0.37.
         assert trader.get_order_fill_cost_usd("ord-x") == pytest.approx(1.7842)
 
     def test_excludes_failed_trade_status(self):
         """A trade that matched off-chain but failed on-chain settlement
-        (py_clob_client_v2's own FAILED_TRADE_STATUS) must not count."""
+        (ClobTrade's own FAILED status) must not count."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-ok", "trade-failed"],
-        }
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-ok", "trade-failed"],
+        )
 
-        def _get_trades(params, only_first_page=True):
-            return {
-                "trade-ok": [{"id": "trade-ok", "taker_order_id": "ord-y", "size": "4.0", "price": "0.5", "status": "CONFIRMED"}],
-                "trade-failed": [{"id": "trade-failed", "taker_order_id": "ord-y", "size": "4.0", "price": "0.5", "status": "FAILED"}],
-            }[params.id]
+        def _list_account_trades(id):
+            pages = {
+                "trade-ok": [_trade("trade-ok", "ord-y", "4.0", "0.5")],
+                "trade-failed": [_trade("trade-failed", "ord-y", "4.0", "0.5", status="FAILED")],
+            }
+            return SimpleNamespace(first_page=lambda: _page(pages[id]))
 
-        trader.client.get_trades.side_effect = _get_trades
+        trader.client.list_account_trades.side_effect = _list_account_trades
         assert trader.get_order_fill_cost_usd("ord-y") == pytest.approx(2.0)
 
     def test_returns_zero_when_no_associate_trades(self):
         trader = _make_trader()
-        trader.client.get_order.return_value = {"status": "live", "associate_trades": []}
+        trader.client.get_order.return_value = SimpleNamespace(status="live", associate_trades=[])
         assert trader.get_order_fill_cost_usd("ord-z") == 0.0
-        trader.client.get_trades.assert_not_called()
+        trader.client.list_account_trades.assert_not_called()
 
     def test_returns_zero_when_associate_trades_field_missing(self):
         trader = _make_trader()
-        trader.client.get_order.return_value = {"status": "live"}
+        trader.client.get_order.return_value = SimpleNamespace(status="live", associate_trades=None)
         assert trader.get_order_fill_cost_usd("ord-missing") == 0.0
 
     def test_returns_zero_on_order_lookup_error(self):
@@ -121,29 +136,29 @@ class TestGetOrderFillCostUsd:
         """A single trade-id lookup raising must not zero out the whole
         result -- the other, successfully-resolved legs still count."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-good", "trade-bad"],
-        }
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-good", "trade-bad"],
+        )
 
-        def _get_trades(params, only_first_page=True):
-            if params.id == "trade-bad":
+        def _list_account_trades(id):
+            if id == "trade-bad":
                 raise Exception("timeout")
-            return [{"id": "trade-good", "taker_order_id": "ord-partial-error", "size": "2.0", "price": "0.3", "status": "CONFIRMED"}]
+            return SimpleNamespace(first_page=lambda: _page([_trade("trade-good", "ord-partial-error", "2.0", "0.3")]))
 
-        trader.client.get_trades.side_effect = _get_trades
+        trader.client.list_account_trades.side_effect = _list_account_trades
         assert trader.get_order_fill_cost_usd("ord-partial-error") == pytest.approx(0.6)
 
     def test_mismatched_trade_id_in_response_is_skipped(self):
         """Defensive: only count a trade record whose own id matches what
-        was requested (get_trades is a filtered list, but never trust it
-        blindly)."""
+        was requested (list_account_trades is a filtered list, but never
+        trust it blindly)."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-1"],
-        }
-        trader.client.get_trades.return_value = [
-            {"id": "some-other-trade", "size": "99.0", "price": "0.99", "status": "CONFIRMED"},
-        ]
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-1"],
+        )
+        trader.client.list_account_trades.return_value = SimpleNamespace(
+            first_page=lambda: _page([_trade("some-other-trade", None, "99.0", "0.99")]),
+        )
         assert trader.get_order_fill_cost_usd("ord-mismatch") == 0.0
 
     def test_maker_leg_uses_own_price_not_taker_top_level_fields(self):
@@ -154,22 +169,15 @@ class TestGetOrderFillCostUsd:
         prices sum to ~1, they are not interchangeable with ours). Must use
         our own `maker_orders[]` leg instead."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-1"],
-        }
-        trader.client.get_trades.return_value = [
-            {
-                "id": "trade-1",
-                "taker_order_id": "0xsomeone-elses-order",
-                "size": "14",
-                "price": "0.79",
-                "status": "CONFIRMED",
-                "trader_side": "MAKER",
-                "maker_orders": [
-                    {"order_id": "ord-maker", "matched_amount": "14", "price": "0.21"},
-                ],
-            },
-        ]
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-1"],
+        )
+        trader.client.list_account_trades.return_value = SimpleNamespace(
+            first_page=lambda: _page([_trade(
+                "trade-1", "0xsomeone-elses-order", "14", "0.79",
+                trader_side="MAKER", maker_orders=(_maker_order("ord-maker", "14", "0.21"),),
+            )]),
+        )
         # Correct cost is OUR leg: 14 * 0.21 = 2.94 -- never 14 * 0.79 = 11.06.
         assert trader.get_order_fill_cost_usd("ord-maker") == pytest.approx(2.94)
 
@@ -178,23 +186,18 @@ class TestGetOrderFillCostUsd:
         match) -- only our own order's leg should count, never the other
         makers' or the taker's totals."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-1"],
-        }
-        trader.client.get_trades.return_value = [
-            {
-                "id": "trade-1",
-                "taker_order_id": "0xtaker",
-                "size": "20",
-                "price": "0.79",
-                "status": "CONFIRMED",
-                "trader_side": "MAKER",
-                "maker_orders": [
-                    {"order_id": "0xother-maker", "matched_amount": "6", "price": "0.21"},
-                    {"order_id": "ord-maker-2", "matched_amount": "14", "price": "0.21"},
-                ],
-            },
-        ]
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-1"],
+        )
+        trader.client.list_account_trades.return_value = SimpleNamespace(
+            first_page=lambda: _page([_trade(
+                "trade-1", "0xtaker", "20", "0.79", trader_side="MAKER",
+                maker_orders=(
+                    _maker_order("0xother-maker", "6", "0.21"),
+                    _maker_order("ord-maker-2", "14", "0.21"),
+                ),
+            )]),
+        )
         assert trader.get_order_fill_cost_usd("ord-maker-2") == pytest.approx(2.94)
 
     def test_corrupted_production_row_334_reproduces_true_cost(self):
@@ -207,25 +210,24 @@ class TestGetOrderFillCostUsd:
         true on-chain cost is $3.0009 (also independently verified against
         the Data API in the issue)."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-a", "trade-b"],
-        }
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-a", "trade-b"],
+        )
 
-        def _get_trades(params, only_first_page=True):
-            return {
-                "trade-a": [{
-                    "id": "trade-a", "taker_order_id": "0xtaker-a", "size": "14", "price": "0.79",
-                    "status": "CONFIRMED", "trader_side": "MAKER",
-                    "maker_orders": [{"order_id": "ord-334", "matched_amount": "14", "price": "0.21"}],
-                }],
-                "trade-b": [{
-                    "id": "trade-b", "taker_order_id": "0xtaker-b", "size": "0.29", "price": "0.79",
-                    "status": "CONFIRMED", "trader_side": "MAKER",
-                    "maker_orders": [{"order_id": "ord-334", "matched_amount": "0.29", "price": "0.21"}],
-                }],
-            }[params.id]
+        def _list_account_trades(id):
+            pages = {
+                "trade-a": [_trade(
+                    "trade-a", "0xtaker-a", "14", "0.79", trader_side="MAKER",
+                    maker_orders=(_maker_order("ord-334", "14", "0.21"),),
+                )],
+                "trade-b": [_trade(
+                    "trade-b", "0xtaker-b", "0.29", "0.79", trader_side="MAKER",
+                    maker_orders=(_maker_order("ord-334", "0.29", "0.21"),),
+                )],
+            }
+            return SimpleNamespace(first_page=lambda: _page(pages[id]))
 
-        trader.client.get_trades.side_effect = _get_trades
+        trader.client.list_account_trades.side_effect = _list_account_trades
         # 14*0.21 + 0.29*0.21 = 2.94 + 0.0609 = 3.0009 (true cost).
         # Pre-fix this returned 14*0.79 + 0.29*0.79 = 11.2891 (the bug).
         assert trader.get_order_fill_cost_usd("ord-334") == pytest.approx(3.0009)
@@ -235,21 +237,15 @@ class TestGetOrderFillCostUsd:
         maker leg of a resolved trade, skip it (and warn) rather than
         guessing with the taker's unrelated top-level fields."""
         trader = _make_trader()
-        trader.client.get_order.return_value = {
-            "status": "matched", "associate_trades": ["trade-1"],
-        }
-        trader.client.get_trades.return_value = [
-            {
-                "id": "trade-1",
-                "taker_order_id": "0xsomeone-else",
-                "size": "14",
-                "price": "0.79",
-                "status": "CONFIRMED",
-                "maker_orders": [
-                    {"order_id": "0xa-different-maker", "matched_amount": "14", "price": "0.21"},
-                ],
-            },
-        ]
+        trader.client.get_order.return_value = SimpleNamespace(
+            status="matched", associate_trades=["trade-1"],
+        )
+        trader.client.list_account_trades.return_value = SimpleNamespace(
+            first_page=lambda: _page([_trade(
+                "trade-1", "0xsomeone-else", "14", "0.79",
+                maker_orders=(_maker_order("0xa-different-maker", "14", "0.21"),),
+            )]),
+        )
         assert trader.get_order_fill_cost_usd("ord-not-in-this-trade") == 0.0
 
 
@@ -258,10 +254,9 @@ class TestSellPositionImmediateCancelReturnsOrderId:
 
     def test_clean_cancel_returns_none_and_order_id(self):
         trader = _make_trader()
-        trader.client.create_and_post_order.return_value = {
-            "orderID": "sell-ord-cancel", "status": "live"
-        }
-        trader.client.cancel.return_value = {"canceled": ["sell-ord-cancel"]}
+        trader.client.place_limit_order.return_value = _accepted("sell-ord-cancel", status="live")
+        trader.client.cancel_order.return_value = SimpleNamespace(canceled=("sell-ord-cancel",), not_canceled={})
+        trader.client.get_order.return_value = SimpleNamespace(status="canceled", size_matched=0)
 
         with patch("src.execution.live_trader.get_orderbook", return_value=_mock_orderbook()):
             result = trader.sell_position_immediate("tok-x", shares=10.0)
@@ -272,9 +267,7 @@ class TestSellPositionImmediateCancelReturnsOrderId:
 
     def test_fill_returns_order_id_and_price(self):
         trader = _make_trader()
-        trader.client.create_and_post_order.return_value = {
-            "orderID": "sell-ord-fill", "status": "matched"
-        }
+        trader.client.place_limit_order.return_value = _accepted("sell-ord-fill", status="matched")
 
         with patch("src.execution.live_trader.get_orderbook", return_value=_mock_orderbook()):
             result = trader.sell_position_immediate("tok-y", shares=10.0)
