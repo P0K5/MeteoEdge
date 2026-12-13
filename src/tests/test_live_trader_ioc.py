@@ -112,6 +112,43 @@ class TestRejected:
         assert result["status"] == "rejected"
         assert "invalid signature" in result["error"]
 
+
+class TestFakNoMatchIsUnfilledNotRejected:
+    """Issue #1579, 2026-12-13 incident: a FAK order with no liquidity at
+    the limit price raises RequestRejectedError with HTTP 400 "no orders
+    found to match with FAK order. FAK orders are partially filled or
+    killed if no match is found." -- a genuine zero fill, not a
+    rejection, and must not count toward the #1576 consecutive-rejection
+    kill switch. Every OTHER RequestRejectedError message is still
+    'rejected' (see TestRejected.test_request_rejected_error_is_rejected_
+    not_unknown above, whose "invalid signature" message does not match)."""
+
+    def test_no_match_message_is_unfilled(self):
+        trader = _trader(place_market_order_side_effect=RequestRejectedError(
+            "no orders found to match with FAK order. FAK orders are partially "
+            "filled or killed if no match is found.",
+            status=400,
+        ))
+        result = trader.place_ioc_buy("tok-1", 85, 5.0)
+        assert result["order_id"] is None
+        assert result["status"] == "unfilled"
+        assert result["filled_contracts"] == 0.0
+        assert result["avg_fill_price_cents"] is None
+        assert result["error"] is None
+
+    def test_other_request_rejected_messages_still_rejected(self):
+        """Sanity check alongside the no-match case above: a different
+        RequestRejectedError message (not the FAK no-match text) is
+        unaffected by this change."""
+        trader = _trader(place_market_order_side_effect=RequestRejectedError(
+            "market is paused", status=400,
+        ))
+        result = trader.place_ioc_buy("tok-1", 85, 5.0)
+        assert result["status"] == "rejected"
+        assert "market is paused" in result["error"]
+
+
+class TestNonPositiveSize:
     def test_non_positive_size_rejected_without_calling_exchange(self):
         """price_cents=0 -> price=0 -> requested_contracts computed as 0.0
         (guarded, never divides by zero) -- recorded as a pre-flight 'error'

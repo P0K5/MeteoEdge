@@ -35,7 +35,7 @@ from src.model.emos_mode import (
 )
 from src.model.residual_correction import compute_residual_stats, MAX_RESIDUAL_MAE_F_FOR_LIVE
 from src.model.ensemble_distribution import get_ensemble_distribution
-from src.data.polymarket import get_orderbook
+from src.data.polymarket import get_orderbook, fetch_books_batch
 from src.data.taf_disruption import check_taf_disruption
 from src.data.open_meteo import fetch_open_meteo_with_spread, fetch_gfs_with_spread
 from src.strategy.fee import estimate_fee_cents
@@ -354,9 +354,12 @@ def _resolve_next_day_mu_sigma(
     return mu_stack, FORECAST_STDDEV_F * next_day_sigma_multiplier
 
 
-def _top_book_levels(entries: "list[dict] | None", best_first_desc: bool) -> "list[dict]":
-    """Parse raw book entries into up to 3 {"price": float, "size": float}
-    levels, sorted best-first (descending price for bids, ascending for asks).
+def _top_book_levels(
+    entries: "list[dict] | None", best_first_desc: bool, limit: int = 3,
+) -> "list[dict]":
+    """Parse raw book entries into up to *limit* (default 3)
+    {"price": float, "size": float} levels, sorted best-first (descending
+    price for bids, ascending for asks).
 
     A single malformed entry (missing/unparseable price or size) is dropped
     rather than raising -- it should not cost us the rest of the book.
@@ -371,7 +374,7 @@ def _top_book_levels(entries: "list[dict] | None", best_first_desc: bool) -> "li
         except (KeyError, TypeError, ValueError):
             continue
     levels.sort(key=lambda lv: lv["price"], reverse=best_first_desc)
-    return levels[:3]
+    return levels[:limit]
 
 
 def _enrich_side_from_book(
@@ -447,6 +450,109 @@ def _enrich_from_clob(bracket: Bracket, orderbooks: "dict[str, dict] | None" = N
 
     _enrich_side_from_book(bracket, "yes", bracket.yes_token_id, orderbooks)
     _enrich_side_from_book(bracket, "no", bracket.no_token_id, orderbooks)
+
+
+# Ask-side band (inclusive, integer cents) that triggers a real order-book
+# fetch purely for telemetry -- issue #1579. The only band the H4
+# favourite-rule forward test (#1545) trades, so bounding the batched
+# fetch to this band keeps it cheap regardless of how many brackets
+# scan_markets evaluates this poll.
+H4_ZONE_ASK_MIN_CENTS = 75
+H4_ZONE_ASK_MAX_CENTS = 99
+
+
+def _ask_in_h4_zone(ask_cents) -> bool:
+    return ask_cents is not None and H4_ZONE_ASK_MIN_CENTS <= ask_cents <= H4_ZONE_ASK_MAX_CENTS
+
+
+def enrich_h4_zone_book_levels(
+    snapshots: "list[dict]",
+    fetch_books_batch_fn=None,
+) -> None:
+    """Populate ``yes``/``no`` ``*_ask_levels``/``*_bid_levels``/
+    ``*_book_status`` on each H4-zone snapshot, via exactly ONE batched
+    order-book request -- issue #1579.
+
+    **Why this exists.** ``yes_ask_cents``/``no_ask_cents`` are the Gamma
+    ``outcomePrices`` displayed/mid price, not a real ask -- #1545's H4
+    forward test was measured against that displayed price, not the book.
+    The snapshot fields this writes already exist (``Bracket``'s own
+    ``_enrich_from_clob``/``_enrich_side_from_book`` populate them) but
+    only when ``ENABLE_CLOB_ENRICHMENT=True``, which defaults off and has
+    never been enabled in production (0 rows, Oct-Dec 2026). This function
+    is independent of that flag -- it always runs -- and bounded to the H4
+    zone so it stays cheap.
+
+    **Additive only.** Mutates qualifying dicts in *snapshots* in place;
+    it NEVER writes ``yes_ask``/``no_ask``/``yes_price_raw``/
+    ``no_price_raw`` or any gate/sizing field -- the H4 forward test and
+    its evaluator depend on those being untouched. Non-qualifying
+    snapshots, and sides whose ``*_book_status`` is already set (e.g. by
+    ``ENABLE_CLOB_ENRICHMENT``'s own per-bracket fetch, if ever enabled
+    alongside this), are left exactly as they were -- this only fills
+    gaps, never overwrites an already-populated side.
+
+    A snapshot qualifies when EITHER side's already-computed ask
+    (``snap["yes_ask"]``/``snap["no_ask"]``) is in
+    ``[H4_ZONE_ASK_MIN_CENTS, H4_ZONE_ASK_MAX_CENTS]``. Out-of-band
+    snapshots are skipped entirely: no token id is collected for them and
+    no HTTP request is made on their behalf.
+
+    **Never fails or slows a poll.** Bounded to exactly one
+    ``fetch_books_batch_fn`` call (a single batched HTTP request with a
+    short timeout) regardless of how many brackets qualify this poll. On
+    any failure -- the batched call itself raises, or returns something
+    unusable -- every attempted side's ``*_book_status`` is set to
+    ``"error"`` and the function returns normally; it never raises, never
+    retries, and never falls back to a per-bracket fetch.
+
+    Args:
+        snapshots: the list of snapshot dicts scan_markets() returned
+            (mutated in place).
+        fetch_books_batch_fn: injected for tests; defaults to
+            ``src.data.polymarket.fetch_books_batch``.
+    """
+    fetch_fn = fetch_books_batch_fn or fetch_books_batch
+    in_zone = [
+        snap for snap in snapshots
+        if _ask_in_h4_zone(snap.get("yes_ask")) or _ask_in_h4_zone(snap.get("no_ask"))
+    ]
+    if not in_zone:
+        return
+
+    targets: "list[tuple[dict, str, str]]" = []  # (snap, side, token_id)
+    for snap in in_zone:
+        for side in ("yes", "no"):
+            if snap.get(f"{side}_book_status") is not None:
+                continue  # already populated by another path -- don't overwrite
+            tid = snap.get(f"{side}_token_id")
+            if tid:
+                targets.append((snap, side, tid))
+
+    if not targets:
+        return
+
+    token_ids = list(dict.fromkeys(tid for _, _, tid in targets))
+
+    try:
+        books = fetch_fn(token_ids)
+    except Exception as e:
+        log.warning("[h4-zone-book] batched fetch raised: %s", e)
+        books = {}
+
+    if not isinstance(books, dict):
+        books = {}
+
+    for snap, side, tid in targets:
+        ob = books.get(tid)
+        if not isinstance(ob, dict) or ("bids" not in ob and "asks" not in ob):
+            snap[f"{side}_book_status"] = "error"
+            continue
+        bids = _top_book_levels(ob.get("bids"), best_first_desc=True, limit=5)
+        asks = _top_book_levels(ob.get("asks"), best_first_desc=False, limit=5)
+        snap[f"{side}_bid_levels"] = bids or None
+        snap[f"{side}_ask_levels"] = asks or None
+        snap[f"{side}_book_status"] = "ok" if (bids or asks) else "empty"
 
 
 @dataclass

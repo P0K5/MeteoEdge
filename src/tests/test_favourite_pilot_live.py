@@ -787,6 +787,73 @@ class TestConsecutiveRejectionPersistsAcrossPolls:
 
 
 # ---------------------------------------------------------------------------
+# FAK no-match is not a rejection (issue #1579, 2026-12-13 incident): a FAK
+# order with no liquidity at the limit raises RequestRejectedError with the
+# "no orders found to match with FAK order" HTTP 400 -- LiveTrader maps this
+# to status='unfilled' (see test_live_trader_ioc.py), which must therefore
+# behave exactly like any other non-rejected status here: it stops the
+# trailing-rejection streak instead of extending it.
+# ---------------------------------------------------------------------------
+
+_FAK_NO_MATCH_UNFILLED = {
+    "order_id": None, "status": "unfilled",
+    "filled_contracts": 0.0, "avg_fill_price_cents": None, "error": None,
+}
+
+
+class TestFakNoMatchDoesNotAdvanceRejectionStreak:
+    def test_three_consecutive_no_match_polls_never_trip_the_kill_switch(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader(fill=_FAK_NO_MATCH_UNFILLED)
+
+        for i, (ticker, station) in enumerate(
+            [("TICK-A", "KORD"), ("TICK-B", "KMIA"), ("TICK-C", "KLAX")]
+        ):
+            run_favourite_pilot(
+                [_row(ticker, station=station, yes_ask=85, no_ask=15)],
+                db, poll_ts=f"2026-12-13T2{i}:06:00+00:00", live_trader=lt,
+            )
+            assert db.fav_pilot_live_trailing_rejections() == 0
+            assert db.get_config("FAV_PILOT_MODE") == "live"
+
+    def test_no_match_in_the_middle_of_a_rejection_streak_resets_the_count(self):
+        """rejected, rejected, no-match(unfilled), rejected -- the no-match
+        row is neither 'rejected' nor 'error', so it stops the trailing
+        count the same way a fill would: the next rejection's count is 1,
+        not 3, and the kill switch never trips."""
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader(fill=_REJECTED_FILL)
+
+        run_favourite_pilot(
+            [_row("TICK-A", station="KORD", yes_ask=85, no_ask=15)],
+            db, poll_ts="2026-12-13T20:06:00+00:00", live_trader=lt,
+        )
+        run_favourite_pilot(
+            [_row("TICK-B", station="KMIA", yes_ask=85, no_ask=15)],
+            db, poll_ts="2026-12-13T21:06:00+00:00", live_trader=lt,
+        )
+        assert db.fav_pilot_live_trailing_rejections() == 2
+
+        lt.place_ioc_buy.return_value = _FAK_NO_MATCH_UNFILLED
+        run_favourite_pilot(
+            [_row("TICK-C", station="KLAX", yes_ask=85, no_ask=15)],
+            db, poll_ts="2026-12-13T22:06:00+00:00", live_trader=lt,
+        )
+        assert db.fav_pilot_live_trailing_rejections() == 0
+        assert db.get_config("FAV_PILOT_MODE") == "live"
+
+        lt.place_ioc_buy.return_value = _REJECTED_FILL
+        run_favourite_pilot(
+            [_row("TICK-D", station="KSEA", yes_ask=85, no_ask=15)],
+            db, poll_ts="2026-12-13T23:06:00+00:00", live_trader=lt,
+        )
+        assert db.fav_pilot_live_trailing_rejections() == 1
+        assert db.get_config("FAV_PILOT_MODE") == "live"
+
+
+# ---------------------------------------------------------------------------
 # No overlap with the main live book (issue #1554, amended 2026-12-06, pt 3)
 # ---------------------------------------------------------------------------
 

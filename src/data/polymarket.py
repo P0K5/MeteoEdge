@@ -3,12 +3,15 @@ import logging
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from src.http_client import cached_fetch_json, fetch
+import httpx
+
+from src.http_client import cached_fetch_json, fetch, USER_AGENT
 
 log = logging.getLogger(__name__)
 from src.config import (
     POLYMARKET_GAMMA_API, POLYMARKET_CLOB_API,
     POLYMARKET_WEATHER_TAG_ID, HTTP_TIMEOUT_SECONDS,
+    CLOB_BOOKS_BATCH_TIMEOUT_SECONDS,
 )
 
 
@@ -488,4 +491,73 @@ def fetch_orderbooks_batch(
             except Exception as e:
                 log.warning("[clob-batch] %s...: %s", tid[:14], e)
                 results[tid] = {}
+    return results
+
+
+def fetch_books_batch(token_ids: list, timeout: float = CLOB_BOOKS_BATCH_TIMEOUT_SECONDS) -> dict:
+    """Fetch order books for multiple tokens in ONE batched ``POST /books``
+    request (issue #1579) -- unlike ``fetch_orderbooks_batch`` above (N
+    individual GET ``/book`` requests via a thread pool), this hits the
+    public CLOB's batch endpoint exactly once, bounding the per-poll cost
+    to a single HTTP round trip no matter how many tokens need a book. No
+    auth required (public market data), same as ``get_orderbook``.
+
+    Request body: a JSON list of ``{"token_id": <id>}`` objects, one per
+    (deduplicated) token. Response: a JSON list of book dicts, one per
+    requested token -- each has ``'asks'``/``'bids'`` lists of
+    ``{"price": str, "size": str}``, NOT guaranteed sorted on either side
+    (callers must sort themselves: ascending for asks, descending for
+    bids). A response item is matched back to its token_id via an
+    ``asset_id``/``token_id`` field when present, falling back to request
+    order (``zip`` with the deduplicated id list) otherwise.
+
+    Never raises -- this must never fail or noticeably slow a poll. ANY
+    failure (network error, timeout, non-2xx status, malformed/non-list
+    response) logs a warning and returns ``{}`` for every requested token,
+    so a caller can tell "could not fetch" (missing key) apart from a
+    genuinely empty book (present key with empty 'asks'/'bids' lists).
+
+    Args:
+        token_ids: CLOB token IDs to fetch (deduplicated internally).
+        timeout: short request timeout in seconds (default
+            ``CLOB_BOOKS_BATCH_TIMEOUT_SECONDS`` -- deliberately much
+            shorter than the single-token ``HTTP_TIMEOUT_SECONDS``).
+
+    Returns:
+        dict mapping token_id -> book dict. Entirely empty on any failure.
+    """
+    if not token_ids:
+        return {}
+
+    # Deduplicate while preserving order, same convention as
+    # fetch_orderbooks_batch -- exactly one book requested per unique token
+    # regardless of how many snapshots share it.
+    unique_ids = list(dict.fromkeys(token_ids))
+
+    try:
+        resp = httpx.post(
+            f"{POLYMARKET_CLOB_API}/books",
+            json=[{"token_id": tid} for tid in unique_ids],
+            timeout=timeout,
+            headers={"User-Agent": USER_AGENT},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except Exception as e:
+        log.warning("[books-batch] fetch failed for %d token(s): %s", len(unique_ids), e)
+        return {}
+
+    if not isinstance(data, list):
+        log.warning("[books-batch] unexpected response shape (not a list): %s", type(data).__name__)
+        return {}
+
+    results: dict = {}
+    for i, item in enumerate(data):
+        if not isinstance(item, dict):
+            continue
+        tid = item.get("asset_id") or item.get("token_id")
+        if not tid and i < len(unique_ids):
+            tid = unique_ids[i]  # positional fallback -- response carries no id field
+        if tid:
+            results[tid] = item
     return results

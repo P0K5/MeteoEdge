@@ -45,6 +45,13 @@ from src.data.polymarket import get_orderbook
 #: nothing at all -- a genuine zero fill, not a rejection (issue #1576).
 _FAK_NOT_FILLED_CODE = "fak_not_filled"
 
+#: Substring of the ``RequestRejectedError`` message raised when a FAK
+#: order finds no match at all (HTTP 400) -- issue #1579, 2026-12-13
+#: incident. A genuine zero fill, not a rejection; mapped to 'unfilled'
+#: in place_ioc_buy below, same as the RejectedOrder._FAK_NOT_FILLED_CODE
+#: case.
+_FAK_NO_MATCH_MESSAGE = "no orders found to match with FAK order"
+
 
 class LiveTrader:
     def __init__(self, client, db=None):
@@ -175,7 +182,12 @@ class LiveTrader:
           - ``place_market_order`` raising ``RequestRejectedError`` (a
             non-success HTTP status -- this is what the 2026-12-12
             signature-rejection incident actually raises) is ``"rejected"``:
-            a confirmed, definitive refusal, no funds moved.
+            a confirmed, definitive refusal, no funds moved -- UNLESS its
+            message contains ``_FAK_NO_MATCH_MESSAGE`` (the 2026-12-13 "no
+            orders found to match with FAK order" 400, issue #1579), which
+            is a genuine zero fill -- ``"unfilled"``, same as the
+            ``code="fak_not_filled"`` case below, and does not count
+            toward the consecutive-rejection kill switch.
           - Any OTHER exception from the submit call (timeout, connection
             loss, rate limit, or anything unexpected) is ``"unknown"`` --
             the exchange may have received the order anyway, so this must
@@ -218,8 +230,23 @@ class LiveTrader:
                 "error": str(e),
             }
         except RequestRejectedError as e:
-            # A non-success HTTP status -- a confirmed, definitive refusal
-            # (this is what the real 2026-12-12 signature rejection raises).
+            # A non-success HTTP status -- usually a confirmed, definitive
+            # refusal (this is what the real 2026-12-12 signature rejection
+            # raises). Issue #1579 (2026-12-13 incident): a FAK order with
+            # no liquidity at the limit price ALSO raises this as HTTP 400
+            # "no orders found to match with FAK order. FAK orders are
+            # partially filled or killed if no match is found." -- that is
+            # a genuine zero fill, not a rejection (same semantics as the
+            # RejectedOrder code=_FAK_NOT_FILLED_CODE case below), and must
+            # not count toward the #1576 consecutive-rejection kill switch.
+            # Every other RequestRejectedError is still 'rejected'.
+            if _FAK_NO_MATCH_MESSAGE in str(e):
+                log.info("[pilot-live] FAK order unmatched for token %s...: %s", token_id[:14], e)
+                return {
+                    "order_id": None, "status": "unfilled",
+                    "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                    "error": None,
+                }
             log.warning("[pilot-live] order rejected for token %s...: %s", token_id[:14], e)
             return {
                 "order_id": None, "status": "rejected",

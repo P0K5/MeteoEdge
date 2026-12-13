@@ -40,7 +40,9 @@ from src.data.freshness_monitor import FreshnessMonitor
 from src.logging_config import setup_logging
 from src.monitoring.alerts import AlertManager
 from src.risk.manager import RiskManager
-from src.strategy.scanner import scan_markets, is_highest_temp_market, is_lowest_temp_market
+from src.strategy.scanner import (
+    scan_markets, is_highest_temp_market, is_lowest_temp_market, enrich_h4_zone_book_levels,
+)
 from src.strategy.favourite_pilot import maybe_settle_pilot_orders_hourly, run_favourite_pilot
 from src.weather.builder import (
     _build_weather, _station_in_active_window, build_weather_for_pricing,
@@ -685,6 +687,18 @@ def poll_once(
         weather, markets, db=db, orderbooks=shared_orderbooks,
         weather_low=weather_low, prob_low_fn=true_probability_low_in_bracket,
     )
+
+    # H4-zone order-book depth capture (issue #1579): one batched request,
+    # bounded to brackets whose displayed ask sits in the H4 forward
+    # test's trading band -- additive only, never touches yes_ask/no_ask
+    # or any gate/sizing field. enrich_h4_zone_book_levels() itself never
+    # raises; this is a second, belt-and-suspenders guard (same pattern as
+    # the favourite pilot call below) so a bug here can never block the
+    # rest of the poll.
+    try:
+        enrich_h4_zone_book_levels(snapshots)
+    except Exception:
+        log.warning("[run] H4-zone book enrichment failed", exc_info=True)
 
     # Check zero-evaluation watchdog (issue #686)
     _check_zero_eval_watchdog(ts, len(markets), len(snapshots), db=db)
