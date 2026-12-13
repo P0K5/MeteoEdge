@@ -1143,11 +1143,11 @@ def main() -> None:
 
     live_trader = None
     if args.live:
-        from src.execution.auth import get_clob_client
+        from src.execution.auth import get_secure_client
         log.info("Checking CLOB connectivity...")
         retry_clob_health_with_backoff()
-        live_trader = LiveTrader(get_clob_client(), db)
-        live_trader._client_factory = get_clob_client  # Each order thread creates its own client
+        live_trader = LiveTrader(get_secure_client(), db)
+        live_trader._client_factory = get_secure_client  # Each order thread creates its own client (issue #1576)
         log.info("MeteoEdge starting in LIVE mode. Real orders will be placed.")
     else:
         log.info("MeteoEdge starting in PAPER mode.")

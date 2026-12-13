@@ -1,10 +1,18 @@
 # MeteoEdge Polymarket Weather Arbitrage System
-# Python 3.10+
+# Python 3.11+ (issue #1576: polymarket-client requires >=3.11)
 
 # HTTP Client
 httpx>=0.24.0
 
-# Polymarket CLOB execution
+# Polymarket order placement/cancellation/status (issue #1576) -- the
+# official replacement for py-clob-client-v2's V2 (POLY_1271) signing,
+# which Polymarket stopped accepting. Pinned to the version the migration
+# was verified against.
+polymarket-client>=0.23,<0.24
+
+# Polymarket CLOB read paths not yet migrated (issue #1576 keeps this only
+# for those -- e.g. dashboard midpoint/orderbook reads, on-chain contract
+# config lookups). Order placement/cancellation/status no longer use this.
 py-clob-client-v2>=1.0.1
 
 # Environment variable loading

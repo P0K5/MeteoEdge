@@ -1,20 +1,15 @@
-"""Tests for sell_position_immediate cancel-error vs cancel-refused distinction (#203)."""
-import sys
-from types import ModuleType
+"""Tests for sell_position_immediate cancel-error vs cancel-refused distinction (#203).
+
+Migrated to polymarket-client mock shapes by issue #1576.
+"""
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
-
-# Stub py_clob_client_v2 for the test environment.
-_clob_stub = ModuleType("py_clob_client_v2")
-_clob_stub.ClobClient = MagicMock  # type: ignore[attr-defined]
-_clob_types_stub = ModuleType("py_clob_client_v2.clob_types")
-for _name in ("AssetType", "BalanceAllowanceParams", "CreateOrderOptions", "OrderArgs", "OrderPayload", "OrderType", "TradeParams"):
-    setattr(_clob_types_stub, _name, MagicMock)
-sys.modules.setdefault("py_clob_client_v2", _clob_stub)
-sys.modules.setdefault("py_clob_client_v2.clob_types", _clob_types_stub)
-
 from src.execution.live_trader import LiveTrader
+
+
+def _accepted(order_id, status="live"):
+    return SimpleNamespace(ok=True, order_id=order_id, status=status)
 
 
 def _make_trader():
@@ -31,28 +26,28 @@ class TestSellPositionImmediateCancelPaths:
 
     def test_cancel_api_errors_order_still_live_raises(self):
         """cancel_order() raises (network error) → exception propagates to caller."""
+        import pytest
         trader = _make_trader()
         # Order placed OK
-        trader.client.create_and_post_order.return_value = {
-            "orderID": "sell-ord-001", "status": "live"
-        }
-        # v2 API: cancel_order() now raises on errors (no try-catch in live_trader.py)
+        trader.client.place_limit_order.return_value = _accepted("sell-ord-001", status="live")
+        trader.client.get_order.return_value = SimpleNamespace(status="live", size_matched=0)
+        # cancel_order() raises on errors (no try-catch in live_trader.py)
         trader.client.cancel_order.side_effect = Exception("connection reset")
 
         with patch("src.execution.live_trader.get_orderbook", return_value=_mock_orderbook()):
             with pytest.raises(Exception, match="connection reset"):
                 trader.sell_position_immediate("tok-001", shares=10.0)
 
-    def test_cancel_returns_false_check_fill_confirms_filled_returns_order_id(self):
-        """cancel_order() returns False (error response) + check_fill confirms filled → returns (order_id, price)."""
+    def test_cancel_returns_not_canceled_check_fill_confirms_filled_returns_order_id(self):
+        """cancel_order() doesn't list the id as canceled (already matched) +
+        check_fill confirms filled → returns (order_id, price)."""
         trader = _make_trader()
-        trader.client.create_and_post_order.return_value = {
-            "orderID": "sell-ord-002", "status": "live"
-        }
-        # v2 API: cancel_order returns False when response has error field
-        trader.client.cancel_order.return_value = {"error": "order already filled"}
+        trader.client.place_limit_order.return_value = _accepted("sell-ord-002", status="live")
+        trader.client.cancel_order.return_value = SimpleNamespace(
+            canceled=(), not_canceled={"sell-ord-002": "order already filled"},
+        )
         # check_fill confirms it is filled
-        trader.client.get_order.return_value = {"status": "matched"}
+        trader.client.get_order.return_value = SimpleNamespace(status="matched", size_matched=10.0)
 
         with patch("src.execution.live_trader.get_orderbook", return_value=_mock_orderbook()):
             result = trader.sell_position_immediate("tok-002", shares=10.0)
@@ -62,15 +57,15 @@ class TestSellPositionImmediateCancelPaths:
         assert order_id == "sell-ord-002"
         assert isinstance(price_cents, int)
 
-    def test_cancel_returns_false_check_fill_open_returns_none(self):
-        """cancel_order() returns False + check_fill shows open → sell_id is None, not sold."""
+    def test_cancel_returns_not_canceled_check_fill_open_returns_none(self):
+        """cancel_order() doesn't list the id as canceled + check_fill shows
+        open → sell_id is None, not sold."""
         trader = _make_trader()
-        trader.client.create_and_post_order.return_value = {
-            "orderID": "sell-ord-003", "status": "live"
-        }
-        # v2 API: cancel_order returns False when response has error field
-        trader.client.cancel_order.return_value = {"error": "cancel failed"}
-        trader.client.get_order.return_value = {"status": "open"}
+        trader.client.place_limit_order.return_value = _accepted("sell-ord-003", status="live")
+        trader.client.cancel_order.return_value = SimpleNamespace(
+            canceled=(), not_canceled={"sell-ord-003": "cancel failed"},
+        )
+        trader.client.get_order.return_value = SimpleNamespace(status="live", size_matched=0)
 
         with patch("src.execution.live_trader.get_orderbook", return_value=_mock_orderbook()):
             result = trader.sell_position_immediate("tok-003", shares=10.0)
@@ -81,9 +76,7 @@ class TestSellPositionImmediateCancelPaths:
     def test_happy_path_immediate_fill_no_cancel_attempted(self):
         """Happy path: order fills immediately → returns (order_id, price), cancel never called."""
         trader = _make_trader()
-        trader.client.create_and_post_order.return_value = {
-            "orderID": "sell-ord-004", "status": "matched"
-        }
+        trader.client.place_limit_order.return_value = _accepted("sell-ord-004", status="matched")
 
         with patch("src.execution.live_trader.get_orderbook", return_value=_mock_orderbook()):
             result = trader.sell_position_immediate("tok-004", shares=10.0)
@@ -91,17 +84,15 @@ class TestSellPositionImmediateCancelPaths:
         assert result is not None
         order_id, price_cents = result
         assert order_id == "sell-ord-004"
-        # v2 API: cancel was never called since status=matched was detected from resp
+        # cancel was never called since status=matched was detected from resp
         trader.client.cancel_order.assert_not_called()
 
     def test_cancel_succeeds_returns_none_for_retry(self):
         """Happy path: cancel succeeds → returns None for caller to retry next poll."""
         trader = _make_trader()
-        trader.client.create_and_post_order.return_value = {
-            "orderID": "sell-ord-005", "status": "live"
-        }
-        # v2 API: cancel_order returns empty/success response on success
-        trader.client.cancel_order.return_value = {}
+        trader.client.place_limit_order.return_value = _accepted("sell-ord-005", status="live")
+        trader.client.get_order.return_value = SimpleNamespace(status="live", size_matched=0)
+        trader.client.cancel_order.return_value = SimpleNamespace(canceled=("sell-ord-005",), not_canceled={})
 
         with patch("src.execution.live_trader.get_orderbook", return_value=_mock_orderbook()):
             result = trader.sell_position_immediate("tok-005", shares=10.0)

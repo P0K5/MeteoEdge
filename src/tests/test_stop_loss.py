@@ -6,24 +6,14 @@ Covers:
 - run._check_stop_loss_exits(): strike counting, bid floor, depth guard, and
   retry-on-unfilled behaviour.
 """
-import sys
-from types import ModuleType
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-# py_clob_client_v2 is not installed in the test environment; stub it out.
-_clob_stub = ModuleType("py_clob_client_v2")
-_clob_stub.ClobClient = MagicMock  # type: ignore[attr-defined]
-_clob_types_stub = ModuleType("py_clob_client_v2.clob_types")
-for _name in ("AssetType", "BalanceAllowanceParams", "CreateOrderOptions", "OrderArgs", "OrderPayload", "OrderType", "TradeParams"):
-    setattr(_clob_types_stub, _name, MagicMock)
-sys.modules.setdefault("py_clob_client_v2", _clob_stub)
-sys.modules.setdefault("py_clob_client_v2.clob_types", _clob_types_stub)
-
-from src.execution.live_trader import LiveTrader  # noqa: E402
-import src.scripts.run as run  # noqa: E402
-import src.execution.position_tracker as position_tracker  # noqa: E402
+from src.execution.live_trader import LiveTrader
+import src.scripts.run as run
+import src.execution.position_tracker as position_tracker
 
 
 # ---------------------------------------------------------------------------
@@ -38,11 +28,15 @@ def _orderbook(bid_price: str, bid_size: str = "100"):
     return {"bids": [{"price": bid_price, "size": bid_size}], "asks": []}
 
 
+def _accepted(order_id, status="live"):
+    return SimpleNamespace(ok=True, order_id=order_id, status=status)
+
+
 class TestSellPositionImmediate:
     def test_matched_immediately_returns_order_and_limit(self):
         """Limit is priced through the bid (70c - 2c = 68c) and fill is reported."""
         trader = _trader()
-        trader.client.create_and_post_order.return_value = {"orderID": "s-1", "status": "matched"}
+        trader.client.place_limit_order.return_value = _accepted("s-1", status="matched")
         with patch("src.execution.live_trader.get_orderbook", return_value=_orderbook("0.70")):
             result = trader.sell_position_immediate("tok-a", 6.25, aggression_cents=2)
         assert result == ("s-1", 68)
@@ -50,9 +44,9 @@ class TestSellPositionImmediate:
     def test_unmatched_order_is_cancelled_and_returns_none(self):
         """If the order does not cross it must be cancelled — returns (None, order_id)."""
         trader = _trader()
-        trader.client.create_and_post_order.return_value = {"orderID": "s-2", "status": "live"}
-        trader.client.get_order.return_value = {"status": "live"}
-        trader.client.cancel_order.return_value = {}
+        trader.client.place_limit_order.return_value = _accepted("s-2", status="live")
+        trader.client.get_order.return_value = SimpleNamespace(status="live", size_matched=0)
+        trader.client.cancel_order.return_value = SimpleNamespace(canceled=("s-2",), not_canceled={})
         with patch("src.execution.live_trader.get_orderbook", return_value=_orderbook("0.70")):
             result = trader.sell_position_immediate("tok-b", 6.25)
         sell_id, cancelled_order_id = result
@@ -63,13 +57,13 @@ class TestSellPositionImmediate:
     def test_cancel_refused_with_fill_confirmed_means_filled_in_flight(self):
         """Cancel refused + check_fill confirms filled → treat as sold."""
         trader = _trader()
-        trader.client.create_and_post_order.return_value = {"orderID": "s-3", "status": "live"}
+        trader.client.place_limit_order.return_value = _accepted("s-3", status="live")
         # check_fill is called twice: once pre-cancel (returns open), once post-cancel-refused (returns filled)
         trader.client.get_order.side_effect = [
-            {"status": "live"},    # pre-cancel check_fill → open
-            {"status": "matched"}, # post-cancel-refused check_fill → filled
+            SimpleNamespace(status="live", size_matched=0),      # pre-cancel check_fill → open
+            SimpleNamespace(status="matched", size_matched=6.25),  # post-cancel-refused check_fill → filled
         ]
-        trader.client.cancel_order.return_value = None
+        trader.client.cancel_order.return_value = SimpleNamespace(canceled=(), not_canceled={"s-3": "already filled"})
         with patch("src.execution.live_trader.get_orderbook", return_value=_orderbook("0.50")):
             result = trader.sell_position_immediate("tok-c", 6.25)
         assert result == ("s-3", 48)
@@ -77,7 +71,7 @@ class TestSellPositionImmediate:
     def test_limit_price_floors_at_one_cent(self):
         """Aggression below the 1c tick floor clamps to 1c, never 0 or negative."""
         trader = _trader()
-        trader.client.create_and_post_order.return_value = {"orderID": "s-4", "status": "matched"}
+        trader.client.place_limit_order.return_value = _accepted("s-4", status="matched")
         with patch("src.execution.live_trader.get_orderbook", return_value=_orderbook("0.02")):
             result = trader.sell_position_immediate("tok-d", 6.25, aggression_cents=5)
         assert result == ("s-4", 1)

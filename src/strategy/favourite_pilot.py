@@ -61,7 +61,12 @@ pre-#1554 "not implemented yet" placeholder. A daily realized-loss kill
 switch (``FAV_PILOT_DAILY_LOSS_LIMIT_USD``) is checked before every live
 order and after every settle run; tripping it sets ``FAV_PILOT_MODE=off``,
 records ``FAV_PILOT_KILL_SWITCH_TRIPPED_AT``/``_REASON`` in ``bot_config``,
-and writes a ``guardrail_events`` row. Pilot live positions are isolated
+and writes a ``guardrail_events`` row. A second, independent kill switch
+(issue #1576) trips on ``CONSECUTIVE_REJECTION_LIMIT`` (3) consecutive
+``rejected``/``error`` live order outcomes in one poll, using the same
+``bot_config``/``guardrail_events`` mechanism -- this catches the
+2026-12-12 incident (every order rejected by the exchange, zero realized
+PnL impact) that the loss-based switch cannot. Pilot live positions are isolated
 from the existing live-trading machinery by construction: this module never
 calls ``db.insert_trade()``/``db.open_position()``, and
 ``src.execution.order_manager``'s wallet reconciliation explicitly excludes
@@ -158,6 +163,18 @@ SKIP_MAIN_BOOK_POSITION = "main_book_position"
 
 #: guardrail_events event_type for the daily-loss kill switch (issue #1554).
 KILL_SWITCH_EVENT_TYPE = "fav_pilot_kill_switch"
+
+#: guardrail_events reason tag for the consecutive-order-rejection kill
+#: switch (issue #1576).
+CONSECUTIVE_REJECTIONS_REASON = "consecutive_order_rejections"
+
+#: Number of consecutive rejected/error live pilot orders that trips the
+#: kill switch (issue #1576). The 2026-12-12 pilot incident burned 13
+#: markets and 13 daily-cap slots placing orders that were ALL rejected
+#: (bad POLY_1271 signatures) -- this stops that bleed after 3, independent
+#: of (and in addition to) the daily realized-loss kill switch above, which
+#: cannot trip on rejected orders (they never cost any realized PnL).
+CONSECUTIVE_REJECTION_LIMIT = 3
 
 #: Module-level latch (issue #1554) so the "FAV_PILOT_MODE=live but no
 #: live_trader is available this process" WARNING is logged once per
@@ -264,14 +281,50 @@ def _maybe_trip_kill_switch(db, live_cfg: dict, now_iso: str) -> bool:
         return True
 
     reason = f"daily_loss_limit: {realized:.2f} <= -{limit:.2f}"
+    _trip_kill_switch(db, now_iso, reason, realized, -limit)
+    return True
+
+
+def _trip_kill_switch(db, now_iso: str, reason: str, value: float, threshold: float) -> None:
+    """Common trip action shared by every ``favourite_pilot`` kill switch
+    (issue #1554's daily realized-loss switch, issue #1576's consecutive-
+    order-rejection switch): ``FAV_PILOT_MODE`` -> ``off``, the two
+    informational ``bot_config`` markers, and one ``guardrail_events`` row.
+    Callers are responsible for their own "already off" short-circuit --
+    this always writes.
+    """
     db.set_config("FAV_PILOT_MODE", MODE_OFF)
     db.set_config("FAV_PILOT_KILL_SWITCH_TRIPPED_AT", now_iso)
     db.set_config("FAV_PILOT_KILL_SWITCH_REASON", reason)
     try:
-        db.log_guardrail_event(now_iso, "GLOBAL", KILL_SWITCH_EVENT_TYPE, realized, -limit, ticker=reason[:200])
+        db.log_guardrail_event(now_iso, "GLOBAL", KILL_SWITCH_EVENT_TYPE, value, threshold, ticker=reason[:200])
     except Exception:
         log.exception("[favourite_pilot] kill-switch guardrail_event write failed")
     log.error("[favourite_pilot] KILL SWITCH TRIPPED -- %s -- FAV_PILOT_MODE set to 'off'", reason)
+
+
+def _maybe_trip_consecutive_rejection_kill_switch(db, now_iso: str, consecutive_count: int) -> bool:
+    """Trip the kill switch if ``consecutive_count`` live pilot orders in a
+    row have come back ``rejected``/``error`` (issue #1576).
+
+    Independent of ``_maybe_trip_kill_switch``'s daily realized-loss check
+    above -- a string of rejected orders costs zero realized PnL (no funds
+    ever moved), so the loss-based switch can never catch the exact
+    2026-12-12 incident (13 straight HTTP-400 signature rejections) this
+    guards against.
+
+    Returns True if the pilot is (now, or already) tripped off for this.
+    """
+    if consecutive_count < CONSECUTIVE_REJECTION_LIMIT:
+        return False
+    if db.get_config("FAV_PILOT_MODE") == MODE_OFF:
+        # Already off -- don't re-log/re-trip within the same call chain.
+        return True
+    reason = (
+        f"{CONSECUTIVE_REJECTIONS_REASON}: {consecutive_count} consecutive "
+        f"rejected/error live orders (limit {CONSECUTIVE_REJECTION_LIMIT})"
+    )
+    _trip_kill_switch(db, now_iso, reason, float(consecutive_count), float(CONSECUTIVE_REJECTION_LIMIT))
     return True
 
 
@@ -568,6 +621,9 @@ def _run_favourite_pilot(
 
     decided_tickers = db.fav_pilot_decided_tickers()
     kill_switch_tripped = False
+    #: Issue #1576: consecutive rejected/error live orders THIS poll --
+    #: reset on any other outcome (filled/partial/unfilled/unknown).
+    consecutive_rejections = 0
 
     for row in snapshots:
         if live_execution and kill_switch_tripped:
@@ -661,6 +717,17 @@ def _run_favourite_pilot(
                 kwargs["skip_reason"] = live_result["skip_reason"]
             else:
                 kwargs.update(live_result)
+                # Issue #1576: a real order was attempted (not just a cap/
+                # pre-trade skip) -- track consecutive rejected/error
+                # outcomes independently of the daily realized-loss switch
+                # above (a rejected order costs zero realized PnL, so that
+                # switch alone can never catch a string of rejections).
+                if live_result.get("status") in ("rejected", "error"):
+                    consecutive_rejections += 1
+                    if _maybe_trip_consecutive_rejection_kill_switch(db, decided_at, consecutive_rejections):
+                        kill_switch_tripped = True  # takes effect from the NEXT row -- this one still records below
+                else:
+                    consecutive_rejections = 0
 
         db.insert_fav_pilot_order(**kwargs)
         # Keep this poll's own view in sync -- guards against a duplicate

@@ -460,6 +460,149 @@ class TestKillSwitch:
 
 
 # ---------------------------------------------------------------------------
+# Consecutive order-rejection kill switch (issue #1576) -- independent of
+# the daily realized-loss switch above: a rejected order costs zero
+# realized PnL (no funds move), so only this switch catches a string of
+# rejections like the 2026-12-12 incident (13 straight HTTP-400 signature
+# rejections, zero PnL impact, zero trip of the loss-based switch).
+# ---------------------------------------------------------------------------
+
+_REJECTED_FILL = {
+    "order_id": None, "status": "rejected",
+    "filled_contracts": 0.0, "avg_fill_price_cents": None,
+    "error": "invalid POLY_1271 signature: signature does not match order hash",
+}
+_ERROR_FILL = {
+    "order_id": None, "status": "error",
+    "filled_contracts": 0.0, "avg_fill_price_cents": None,
+    "error": "pre-flight failure",
+}
+_FULL_FILL = {
+    "order_id": "0xorderX", "status": "filled",
+    "filled_contracts": 5.0 / 0.85, "avg_fill_price_cents": 85.0, "error": None,
+}
+
+
+class TestConsecutiveRejectionKillSwitch:
+    def _rows(self, n: int) -> list:
+        stations = ["KORD", "KMIA", "KLAX", "KSEA", "KBOS"]
+        return [
+            _row(f"TICK-{i}", station=stations[i], yes_ask=85, no_ask=15)
+            for i in range(n)
+        ]
+
+    def test_trips_after_three_consecutive_rejections(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        lt.place_ioc_buy.side_effect = [_REJECTED_FILL, _REJECTED_FILL, _REJECTED_FILL, _FULL_FILL]
+
+        run_favourite_pilot(
+            self._rows(4), db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+        )
+
+        # Only the 3 rejected attempts were made -- the kill switch trips
+        # on the 3rd and the loop stops before the 4th row is even decided.
+        assert lt.place_ioc_buy.call_count == 3
+        rows = _all_fav_pilot_rows(db)
+        assert {"TICK-0", "TICK-1", "TICK-2"} <= rows.keys()
+        assert "TICK-3" not in rows, "the 4th ticker must be left undecided, not skipped"
+        for i in range(3):
+            assert rows[f"TICK-{i}"]["status"] == "rejected"
+        assert db.get_config("FAV_PILOT_MODE") == "off"
+        assert "consecutive_order_rejections" in db.get_config("FAV_PILOT_KILL_SWITCH_REASON")
+
+    def test_mix_of_rejected_and_error_both_count(self):
+        """'rejected' and 'error' both count toward the same consecutive
+        streak -- the issue says 'rejected/error' together."""
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        lt.place_ioc_buy.side_effect = [_REJECTED_FILL, _ERROR_FILL, _REJECTED_FILL, _FULL_FILL]
+
+        run_favourite_pilot(
+            self._rows(4), db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+        )
+
+        assert lt.place_ioc_buy.call_count == 3
+        assert db.get_config("FAV_PILOT_MODE") == "off"
+
+    def test_two_rejections_then_a_fill_does_not_trip(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        lt.place_ioc_buy.side_effect = [_REJECTED_FILL, _REJECTED_FILL, _FULL_FILL]
+
+        run_favourite_pilot(
+            self._rows(3), db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+        )
+
+        assert lt.place_ioc_buy.call_count == 3
+        rows = _all_fav_pilot_rows(db)
+        assert rows["TICK-0"]["status"] == "rejected"
+        assert rows["TICK-1"]["status"] == "rejected"
+        assert rows["TICK-2"]["status"] == "filled"
+        assert db.get_config("FAV_PILOT_MODE") == "live"
+
+    def test_a_fill_in_between_resets_the_streak(self):
+        """rejected, rejected, filled, rejected, rejected -- never 3 IN A
+        ROW, so the switch must not trip."""
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        lt.place_ioc_buy.side_effect = [
+            _REJECTED_FILL, _REJECTED_FILL, _FULL_FILL, _REJECTED_FILL, _REJECTED_FILL,
+        ]
+
+        run_favourite_pilot(
+            self._rows(5), db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+        )
+
+        assert lt.place_ioc_buy.call_count == 5
+        assert db.get_config("FAV_PILOT_MODE") == "live"
+
+    def test_writes_guardrail_event_with_consecutive_rejections_reason(self):
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        lt.place_ioc_buy.side_effect = [_REJECTED_FILL, _REJECTED_FILL, _REJECTED_FILL]
+
+        run_favourite_pilot(
+            self._rows(3), db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+        )
+
+        events = db._conn.execute(
+            "SELECT ticker FROM guardrail_events WHERE event_type='fav_pilot_kill_switch'"
+        ).fetchall()
+        assert len(events) == 1
+        assert "consecutive_order_rejections" in events[0][0]
+
+    def test_unfilled_and_unknown_do_not_count_as_rejections(self):
+        """'unfilled' (confirmed zero match) and 'unknown' (ambiguous
+        submit-raise) are distinct outcomes from a real exchange rejection
+        -- neither should feed the consecutive-rejection counter."""
+        db = _db()
+        _set(db, FAV_PILOT_MODE="live", FAV_PILOT_STAKE_USD=5.0)
+        lt = _live_trader()
+        unfilled = {
+            "order_id": "0xunfilled", "status": "unfilled",
+            "filled_contracts": 0.0, "avg_fill_price_cents": None, "error": None,
+        }
+        unknown = {
+            "order_id": None, "status": "unknown",
+            "filled_contracts": 0.0, "avg_fill_price_cents": None, "error": "timeout",
+        }
+        lt.place_ioc_buy.side_effect = [unfilled, unknown, unfilled, unknown]
+
+        run_favourite_pilot(
+            self._rows(4), db, poll_ts="2026-12-05T12:00:00+00:00", live_trader=lt,
+        )
+
+        assert lt.place_ioc_buy.call_count == 4
+        assert db.get_config("FAV_PILOT_MODE") == "live"
+
+
+# ---------------------------------------------------------------------------
 # No overlap with the main live book (issue #1554, amended 2026-12-06, pt 3)
 # ---------------------------------------------------------------------------
 

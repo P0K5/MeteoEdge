@@ -1,21 +1,22 @@
-"""Tests for LiveTrader DB integration (Issue B: replace live_state.json with DB)."""
-import sys
-from types import ModuleType
-from unittest.mock import MagicMock, patch
+"""Tests for LiveTrader DB integration (Issue B: replace live_state.json with DB).
+
+Migrated to polymarket-client mock shapes by issue #1576.
+"""
+from types import SimpleNamespace
 
 import pytest
 
-# py_clob_client_v2 is not installed in the test environment; stub it out.
-_clob_stub = ModuleType("py_clob_client_v2")
-_clob_stub.ClobClient = MagicMock  # type: ignore[attr-defined]
-_clob_types_stub = ModuleType("py_clob_client_v2.clob_types")
-for _name in ("AssetType", "BalanceAllowanceParams", "CreateOrderOptions", "OrderArgs", "OrderPayload", "OrderType", "TradeParams"):
-    setattr(_clob_types_stub, _name, MagicMock)
-sys.modules.setdefault("py_clob_client_v2", _clob_stub)
-sys.modules.setdefault("py_clob_client_v2.clob_types", _clob_types_stub)
-
 from src.data.db import Database
 from src.execution.live_trader import LiveTrader
+from unittest.mock import MagicMock
+
+
+def _accepted(order_id):
+    return SimpleNamespace(ok=True, order_id=order_id)
+
+
+def _rejected():
+    return SimpleNamespace(ok=False, code="unmatched", message="no match")
 
 
 def _db() -> Database:
@@ -23,7 +24,7 @@ def _db() -> Database:
 
 
 def _make_trader(db=None):
-    """Return a LiveTrader with a mock ClobClient."""
+    """Return a LiveTrader with a mock SecureClient."""
     mock_client = MagicMock()
     return LiveTrader(mock_client, db=db)
 
@@ -34,7 +35,7 @@ class TestPlaceOrderWritesPosition:
     def test_place_order_inserts_open_position(self):
         db = _db()
         trader = _make_trader(db)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-abc123"}
+        trader.client.place_limit_order.return_value = _accepted("ord-abc123")
 
         trader.place_order(
             token_id="tok-001",
@@ -58,7 +59,7 @@ class TestPlaceOrderWritesPosition:
         """Issue #746: size_eur is set at placement (== stake), before any outcome."""
         db = _db()
         trader = _make_trader(db)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-size1"}
+        trader.client.place_limit_order.return_value = _accepted("ord-size1")
 
         trader.place_order(
             token_id="tok-size", side="NO", price_cents=70, size_usdc=5.0,
@@ -73,7 +74,7 @@ class TestPlaceOrderWritesPosition:
     def test_place_order_no_db_does_not_raise(self):
         """place_order() without DB must not raise."""
         trader = _make_trader(db=None)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-xyz"}
+        trader.client.place_limit_order.return_value = _accepted("ord-xyz")
         result = trader.place_order("tok-002", "YES", 60, 5.0, ticker="0xtok-002-condition")
         assert result == "ord-xyz"
 
@@ -82,14 +83,14 @@ class TestPlaceOrderWritesPosition:
         db = MagicMock()
         db.open_position.side_effect = RuntimeError("disk full")
         trader = _make_trader(db=db)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-critical"}
+        trader.client.place_limit_order.return_value = _accepted("ord-critical")
 
         result = trader.place_order("tok-003", "NO", 65, 5.0, ticker="0xtok-003-condition")
         assert result == "ord-critical"
 
-    def test_place_order_raises_if_no_order_id(self):
+    def test_place_order_raises_if_rejected(self):
         trader = _make_trader()
-        trader.client.create_and_post_order.return_value = {}
+        trader.client.place_limit_order.return_value = _rejected()
         with pytest.raises(RuntimeError, match="Order placement failed"):
             trader.place_order("tok-fail", "NO", 70, 5.0, ticker="0xtok-fail-condition")
 
@@ -102,11 +103,11 @@ class TestPlaceOrderWritesPosition:
 
     def test_place_order_rejects_empty_ticker(self):
         """An explicitly-empty ticker must also fail loudly, before the order
-        ever reaches the exchange (create_and_post_order is never called)."""
+        ever reaches the exchange (place_limit_order is never called)."""
         trader = _make_trader()
         with pytest.raises(ValueError, match="non-empty ticker"):
             trader.place_order("tok-empty-ticker", "NO", 70, 5.0, ticker="")
-        trader.client.create_and_post_order.assert_not_called()
+        trader.client.place_limit_order.assert_not_called()
 
 
 class TestCancelOrderClosesPosition:
@@ -129,32 +130,33 @@ class TestCancelOrderClosesPosition:
             shares=7.0, entry_ts="2024-01-15T12:01:00Z",
         )
         trader = _make_trader(db)
-        # v2 API: cancel_order takes OrderPayload and returns success response
-        trader.client.cancel_order.return_value = {}  # Empty response indicates success
+        trader.client.cancel_order.return_value = SimpleNamespace(canceled=("ord-to-cancel",), not_canceled={})
 
         result = trader.cancel_order("ord-to-cancel")
 
         assert result is True
         assert db.get_open_positions() == []
+        trader.client.cancel_order.assert_called_once_with(order_id="ord-to-cancel")
 
     def test_cancel_order_no_db_returns_true(self):
         trader = _make_trader(db=None)
-        # v2 API: cancel_order takes OrderPayload and returns success response
-        trader.client.cancel_order.return_value = {}  # Empty response indicates success
+        trader.client.cancel_order.return_value = SimpleNamespace(canceled=("ord-no-db",), not_canceled={})
         assert trader.cancel_order("ord-no-db") is True
 
     def test_cancel_order_client_error_raises(self):
-        """v2 API: cancel_order failures now raise exceptions (hard error)."""
+        """cancel_order() failures raise exceptions (hard error) -- propagate."""
         trader = _make_trader(db=None)
         trader.client.cancel_order.side_effect = Exception("network error")
         with pytest.raises(Exception, match="network error"):
             trader.cancel_order("ord-net-fail")
 
-    def test_cancel_order_with_error_response_returns_false(self):
-        """v2 API: if response has an error field, cancel_order() returns False."""
+    def test_cancel_order_not_in_canceled_tuple_returns_false(self):
+        """If the order id isn't in the response's `canceled` tuple (e.g. it
+        was already filled/cancelled elsewhere), cancel_order() returns False."""
         trader = _make_trader(db=None)
-        trader.client.cancel_order.return_value = {"error": "order not found"}
-        # Success is False when error is present in response
+        trader.client.cancel_order.return_value = SimpleNamespace(
+            canceled=(), not_canceled={"ord-missing": "order not found"},
+        )
         result = trader.cancel_order("ord-missing")
         assert result is False
 
@@ -174,7 +176,7 @@ class TestNoLiveStateJson:
         with tempfile.TemporaryDirectory() as tmpdir:
             db = _db()
             trader = _make_trader(db)
-            trader.client.create_and_post_order.return_value = {"orderID": "ord-json-test"}
+            trader.client.place_limit_order.return_value = _accepted("ord-json-test")
             trader.place_order("tok-json", "NO", 70, 5.0, ticker="0xtok-json-condition")
             # No .json files should have been created
             json_files = [f for f in os.listdir(tmpdir) if f.endswith(".json")]

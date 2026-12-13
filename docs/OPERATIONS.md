@@ -17,9 +17,32 @@ This document covers deployment, configuration, runtime modes, settlement proces
 ### Prerequisites
 
 - Linux/Unix system with systemd
-- Python 3.10+
+- **Python 3.11+** (bumped from 3.10 by issue #1576: `polymarket-client`
+  requires >=3.11). The server has `/usr/bin/python3.11`.
 - Virtual environment with dependencies installed (see `requirements.txt`)
 - API credentials for Polymarket (L1 wallet key + L2 derived credentials for live mode)
+
+### Python 3.11 venv rebuild (issue #1576)
+
+The bot venv was built against Python 3.10 before #1576; `polymarket-client`
+(order placement/cancellation/status, replacing `py-clob-client-v2`'s
+rejected POLY_1271 signing) requires Python >=3.11. Rebuild the venv against
+3.11 rather than trying to upgrade it in place:
+
+```bash
+cd ~/MeteoEdge && git pull
+mv .venv .venv-py310-bak   # rollback is `mv .venv-py310-bak .venv` if anything goes wrong
+python3.11 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+sudo systemctl restart meteoedge
+```
+
+Restart the other units that read from `.venv` the same way (dashboard,
+timers pick up the rebuilt venv automatically — they all reference
+`.venv/bin/python` in their unit files, not a version-pinned path). Before
+flipping `FAV_PILOT_MODE`/live trading back on, run a 1¢ GTC probe through
+the bot's own `LiveTrader` (not a one-off script) to confirm order signing
+works end-to-end against the rebuilt venv.
 
 ### Installation
 

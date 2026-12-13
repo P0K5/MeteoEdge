@@ -24,25 +24,11 @@ Covers every acceptance criterion and test requirement listed on #977.
 from __future__ import annotations
 
 import logging
-import sys
 from datetime import datetime, timedelta, timezone
-from types import ModuleType
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-# py_clob_client_v2 is not installed in the test environment; stub it out
-# before importing anything that touches it (mirrors test_order_manager.py).
-_clob_stub = ModuleType("py_clob_client_v2")
-_clob_stub.ClobClient = MagicMock  # type: ignore[attr-defined]
-_clob_types_stub = ModuleType("py_clob_client_v2.clob_types")
-for _name in (
-    "AssetType", "BalanceAllowanceParams", "CreateOrderOptions",
-    "OrderArgs", "OpenOrderParams", "OrderPayload", "OrderType", "TradeParams",
-):
-    setattr(_clob_types_stub, _name, MagicMock)
-sys.modules.setdefault("py_clob_client_v2", _clob_stub)
-sys.modules.setdefault("py_clob_client_v2.clob_types", _clob_types_stub)
 
 from src.data.db import Database  # noqa: E402
 from src.execution.live_trader import LiveTrader  # noqa: E402
@@ -65,7 +51,7 @@ class TestPlaceOrderRealTicker:
     def test_place_order_writes_real_ticker_when_provided(self):
         db = _db()
         trader = LiveTrader(MagicMock(), db)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-real-ticker"}
+        trader.client.place_limit_order.return_value = SimpleNamespace(ok=True, order_id="ord-real-ticker")
 
         trader.place_order(
             token_id="tok-real-ticker", side="NO", price_cents=70, size_usdc=5.0,
@@ -84,27 +70,27 @@ class TestPlaceOrderRealTicker:
         never silently reintroduce the placeholder."""
         db = _db()
         trader = LiveTrader(MagicMock(), db)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-no-ticker"}
+        trader.client.place_limit_order.return_value = SimpleNamespace(ok=True, order_id="ord-no-ticker")
 
         with pytest.raises(TypeError):
             trader.place_order(
                 token_id="tok-no-ticker", side="NO", price_cents=70, size_usdc=5.0, station="KORD",
             )
         # The order must never have reached the exchange for a call missing ticker.
-        trader.client.create_and_post_order.assert_not_called()
+        trader.client.place_limit_order.assert_not_called()
         assert db.get_open_positions() == []
 
     def test_place_order_empty_ticker_raises(self):
         db = _db()
         trader = LiveTrader(MagicMock(), db)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-empty-ticker"}
+        trader.client.place_limit_order.return_value = SimpleNamespace(ok=True, order_id="ord-empty-ticker")
 
         with pytest.raises(ValueError, match="non-empty ticker"):
             trader.place_order(
                 token_id="tok-empty-ticker", side="NO", price_cents=70, size_usdc=5.0,
                 station="KORD", ticker="",
             )
-        trader.client.create_and_post_order.assert_not_called()
+        trader.client.place_limit_order.assert_not_called()
         assert db.get_open_positions() == []
 
 
@@ -148,7 +134,7 @@ class TestHasLiveTradeTodaySurvivesCrashBeforeAppend:
         scenario still leaves has_live_trade_today() able to find the row."""
         db = _db()
         trader = LiveTrader(MagicMock(), db)
-        trader.client.create_and_post_order.return_value = {"orderID": "ord-crash-2"}
+        trader.client.place_limit_order.return_value = SimpleNamespace(ok=True, order_id="ord-crash-2")
         trader.place_order(
             token_id="tok-crash-2", side="NO", price_cents=70, size_usdc=5.0,
             station="KORD", ticker="0xrealcondition-crash-2",

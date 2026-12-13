@@ -1,4 +1,35 @@
-"""Live order execution via Polymarket CLOB."""
+"""Live order execution via Polymarket.
+
+Issue #1576: migrated off ``py_clob_client_v2``'s V2 (POLY_1271) order
+signing -- Polymarket stopped accepting those signatures (every order in the
+2026-12-12 pilot incident was rejected with HTTP 400 "invalid POLY_1271
+signature"). ``self.client`` is now the sync ``polymarket.SecureClient``
+from the official ``polymarket-client`` SDK (``src.execution.auth.
+get_secure_client()``), for ALL order placement/cancellation/status and
+balance reads. The SDK resolves tick size / neg-risk / market metadata
+itself, so there is no more local ``_order_options()`` pre-flight step.
+
+Response shapes this module relies on (verified against the installed
+``polymarket-client`` 0.23.0):
+  - ``place_limit_order`` / ``place_market_order`` return either an
+    ``AcceptedOrder`` (``ok=True``, ``order_id``, ``status`` in
+    ``{"live", "matched", "delayed"}``, ``making_amount`` = USDC spent,
+    ``taking_amount`` = shares received) or a ``RejectedOrder``
+    (``ok=False``, ``code``, ``message``) -- never raise for an ordinary
+    exchange-level rejection with a known machine-readable code. A request
+    that fails at the HTTP/protocol level (e.g. the 2026-12-12 signature
+    rejection) raises ``RequestRejectedError`` instead.
+  - ``get_order`` returns an ``OpenOrder`` with ``.status`` (str) and
+    ``.size_matched`` (Decimal).
+  - ``cancel_order`` returns a ``CancelOrdersResponse`` with ``.canceled``
+    (tuple of order ids) and ``.not_canceled`` (dict of id -> reason).
+  - ``get_balance_allowance`` returns a ``BalanceAllowance`` with
+    ``.balance`` (int, base units).
+  - ``list_account_trades(id=trade_id)`` returns a ``Paginator`` of
+    ``ClobTrade`` (``.trader_side`` in ``{"TAKER", "MAKER"}``,
+    ``.taker_order_id``, ``.maker_orders`` (tuple of ``MakerOrder``),
+    ``.status`` in ``{...,"FAILED"}``).
+"""
 import logging
 import math
 from datetime import datetime
@@ -6,40 +37,24 @@ from datetime import datetime
 log = logging.getLogger(__name__)
 from typing import Literal
 
-from py_clob_client_v2 import ClobClient
-from py_clob_client_v2.clob_types import (
-    AssetType,
-    BalanceAllowanceParams,
-    CreateOrderOptions,
-    OrderArgs,
-    OrderPayload,
-    OrderType,
-    TradeParams,
-)
+from polymarket import RequestRejectedError, SigningError, UserInputError
 
 from src.data.polymarket import get_orderbook
 
+#: ``RejectedOrder.code`` value the SDK uses for a FAK/FOK order that matched
+#: nothing at all -- a genuine zero fill, not a rejection (issue #1576).
+_FAK_NOT_FILLED_CODE = "fak_not_filled"
+
 
 class LiveTrader:
-    def __init__(self, client: ClobClient, db=None):
+    def __init__(self, client, db=None):
         self.client = client
         self._db = db
 
-    def _order_options(self, token_id: str) -> CreateOrderOptions:
-        try:
-            tick_size = self.client.get_tick_size(token_id)
-            neg_risk = self.client.get_neg_risk(token_id)
-        except Exception:
-            log.exception("[live] could not read tick size / neg_risk for token %s -- order not placed", token_id)
-            raise
-        if tick_size is None or neg_risk is None:
-            raise RuntimeError(f"exchange returned no tick size or neg_risk for token {token_id} -- order not placed")
-        return CreateOrderOptions(tick_size=tick_size, neg_risk=neg_risk)
-
     def get_usdc_balance(self) -> float:
         """Return available USDC in the CLOB (internal balance, not on-chain)."""
-        bal = self.client.get_balance_allowance(BalanceAllowanceParams(asset_type=AssetType.COLLATERAL))
-        return int(bal["balance"]) / 1e6
+        bal = self.client.get_balance_allowance(asset_type="COLLATERAL")
+        return int(bal.balance) / 1e6
 
     def place_order(
         self,
@@ -61,8 +76,8 @@ class LiveTrader:
 
         ``ticker`` must be the market's real condition id (candidate.bracket.ticker)
         -- required, no synthetic fallback. Issue #977: a prior
-        ``f"{station}-order-{order_id[:8]}"`` placeholder, written when the caller
-        didn't pass a real ticker, broke Database.has_live_trade_today()'s
+        ``f"{station}-order-{order_id[:8]}"`` placeholder, written when the
+        caller didn't pass a real ticker, broke Database.has_live_trade_today()'s
         ticker-matched entry-gate query -- it could never match a live order's
         trades row, so a same-day re-entry on a bracket whose open_positions row
         had already been cleaned up (e.g. after a timed-out order was cancelled)
@@ -74,15 +89,8 @@ class LiveTrader:
             raise ValueError("place_order() requires a non-empty ticker (the market's real condition id)")
         price = round(price_cents / 100, 4)
         size = round(size_usdc / price, 2)  # contracts = USDC / price_per_contract
-        args = OrderArgs(
-            token_id=token_id,
-            price=price,
-            size=size,
-            side="BUY",  # Always BUY YES or NO tokens -- never short
-        )
-        options = self._order_options(token_id)
-        resp = self.client.create_and_post_order(args, options)
-        order_id = resp.get("orderID") or resp.get("id")
+        resp = self.client.place_limit_order(token_id=token_id, price=price, size=size, side="BUY")
+        order_id = getattr(resp, "order_id", None) if getattr(resp, "ok", False) else None
         if not order_id:
             raise RuntimeError(f"Order placement failed: {resp}")
 
@@ -119,7 +127,7 @@ class LiveTrader:
                 )
             except Exception as db_err:
                 logging.critical(
-                    "[live] CRITICAL: CLOB order %s placed but DB write failed: %s. "
+                    "[live] CRITICAL: order %s placed but DB write failed: %s. "
                     "Position details: token_id=%s side=%s price=%sc size=%s",
                     order_id, db_err, token_id, side, price_cents, size,
                 )
@@ -127,91 +135,101 @@ class LiveTrader:
         return order_id
 
     def place_ioc_buy(self, token_id: str, limit_price_cents: int, size_usdc: float) -> dict:
-        """Place an immediate-or-cancel BUY limit order for the H4 favourite-
-        rule pilot (issue #1554). Returns a fill-result dict; never writes to
-        ``trades``/``open_positions`` and never raises.
+        """Place an immediate-or-cancel BUY order for the H4 favourite-rule
+        pilot (issue #1554), migrated to ``polymarket-client`` (issue #1576).
+        Returns a fill-result dict; never writes to ``trades``/
+        ``open_positions`` and never raises.
 
-        **Order type: FAK, not FOK.** Both are supported by the installed
-        ``py_clob_client_v2`` for a V2 limit order (``OrderArgsV2`` built via
-        ``create_order()``): ``clob_types.OrderType`` defines
-        ``GTC``/``FOK``/``GTD``/``FAK``, and ``create_and_post_order()`` /
-        ``post_order()`` pass ``order_type`` straight through to the exchange
-        payload (``order_to_json_v2``'s ``orderType`` field) with no
-        limit-vs-market restriction -- the only ``order_type`` guard in
-        ``post_order()`` is "post_only is not supported for FOK/FAK", which
-        does not apply here (``post_only`` is never set). FAK (fill-and-kill:
-        a partial fill is allowed, the unmatched remainder is cancelled by
-        the exchange) is required rather than FOK (fill-or-kill: all-or-
-        nothing) because issue #1554's own acceptance criteria require a
-        partial fill to count toward exposure/PnL -- FOK can never partially
-        fill, so it would silently convert every partial-liquidity fill into
-        a full cancel ("unfilled") and understate what's actually achievable.
-        Either way the order never rests on the book (the issue's "stake/
-        limit contracts" requirement).
+        **Order type: FAK, not FOK.** Issue #1554's acceptance criteria
+        require a partial fill to count toward exposure/PnL -- FOK can
+        never partially fill, so it would silently convert every
+        partial-liquidity fill into a full cancel ("unfilled"). Either way
+        the order never rests on the book.
 
         Args:
             token_id: the chosen side's CLOB token id.
-            limit_price_cents: integer cents, e.g. quoted ask + slippage cap.
-            size_usdc: stake in USD -- converted to contracts at the limit
-                price (same ``round(size_usdc / price, 2)`` convention as
-                ``place_order``).
+            limit_price_cents: integer cents, e.g. quoted ask + slippage cap --
+                passed as ``max_price`` (a BUY never fills worse than this).
+            size_usdc: stake in USD -- passed directly as the market order's
+                ``amount`` (spend target); the SDK determines the share count.
 
         Returns:
             dict with keys ``order_id`` (str or None), ``status``
             (``"filled"``/``"partial"``/``"unfilled"``/``"rejected"``/
             ``"error"``/``"unknown"``), ``filled_contracts`` (float),
             ``avg_fill_price_cents`` (float or None -- None only when
-            ``filled_contracts`` is 0; amended 2026-12-06, point 5: when
-            ``filled_contracts > 0`` this is NEVER None, even if the cost
-            lookup fails -- it falls back to ``limit_price_cents``, logged
-            at WARNING, so exposure/settle PnL downstream never silently
-            reads a real fill as $0), and ``error`` (str or None, set only
-            on ``"error"``/``"rejected"``/``"unknown"``).
+            ``filled_contracts`` is 0; when ``filled_contracts > 0`` this is
+            NEVER None, even if ``making_amount`` is somehow 0 -- it falls
+            back to ``limit_price_cents``, logged at WARNING, so exposure/
+            settle PnL downstream never silently reads a real fill as $0),
+            and ``error`` (str or None, set only on ``"error"``/
+            ``"rejected"``/``"unknown"``).
 
-        **``unknown`` (amended 2026-12-06, issue #1554's real-money-safety
-        review).** Used whenever the fill outcome genuinely cannot be
-        confirmed, as opposed to a confirmed zero: (a) the submit call
-        itself (``create_and_post_order``) raised -- the exchange may still
-        have received the order (e.g. a timeout after send), so this is
-        NOT the same as the pre-flight ``"error"`` case below, which can
-        only happen before the order is ever sent; (b) an ``order_id`` was
-        returned but the fill-status lookup (``client.get_order``) itself
-        raised, as distinct from a lookup that *succeeds* and reports zero
-        matched (a genuine ``"unfilled"``). ``src.strategy.favourite_pilot``
-        counts ``unknown`` rows at full stake toward exposure (never
-        assumed zero-risk) and reconciles them on a later poll.
+        **Status mapping (issue #1576).**
+          - A pre-flight guard in THIS function (non-positive size/price --
+            the order is never sent) is ``"error"``.
+          - ``place_market_order`` raising ``UserInputError`` (SDK-side
+            validation failure, never sent) or ``SigningError`` (could not
+            sign, never sent) is also ``"error"`` -- the exchange definitely
+            never saw this order.
+          - ``place_market_order`` raising ``RequestRejectedError`` (a
+            non-success HTTP status -- this is what the 2026-12-12
+            signature-rejection incident actually raises) is ``"rejected"``:
+            a confirmed, definitive refusal, no funds moved.
+          - Any OTHER exception from the submit call (timeout, connection
+            loss, rate limit, or anything unexpected) is ``"unknown"`` --
+            the exchange may have received the order anyway, so this must
+            NOT be recorded as ``"error"`` (would wrongly imply zero risk)
+            nor silently dropped. Reconciled on a later poll.
+          - A returned ``RejectedOrder`` with ``code="fak_not_filled"`` is a
+            genuine, confirmed zero fill -- ``"unfilled"``. Any other
+            ``RejectedOrder`` code is a genuine rejection -- ``"rejected"``
+            (counts toward ``favourite_pilot``'s consecutive-rejection kill
+            switch, issue #1576).
+          - A returned ``AcceptedOrder`` with ``taking_amount <= 0`` is
+            ``"unfilled"``; otherwise ``"filled"`` when
+            ``taking_amount`` covers the full requested size, else
+            ``"partial"``.
+
+        ``src.strategy.favourite_pilot`` counts ``unknown`` rows at full
+        stake toward exposure (never assumed zero-risk) and reconciles them
+        on a later poll.
         """
         price = round(limit_price_cents / 100, 4)
-        size = round(size_usdc / price, 2) if price > 0 else 0.0
-        if size <= 0:
+        requested_contracts = round(size_usdc / price, 2) if price > 0 else 0.0
+        if size_usdc <= 0 or requested_contracts <= 0:
             return {
-                "order_id": None, "status": "rejected",
+                "order_id": None, "status": "error",
                 "filled_contracts": 0.0, "avg_fill_price_cents": None,
-                "error": f"non-positive order size ({size}) for price {price}",
+                "error": f"non-positive order size/price (size_usdc={size_usdc}, price={price})",
             }
 
         try:
-            args = OrderArgs(token_id=token_id, price=price, size=size, side="BUY")
-            options = self._order_options(token_id)
-        except Exception as e:
-            # Pre-flight only -- the order was never sent to the exchange,
-            # so this is unambiguous: 'error', never 'unknown'.
+            resp = self.client.place_market_order(
+                token_id=token_id, side="BUY", amount=str(size_usdc),
+                max_price=str(price), order_type="FAK",
+            )
+        except (UserInputError, SigningError) as e:
+            # Validation/signing failure -- the SDK never sent a request.
             log.exception("[pilot-live] pre-flight failed for token %s... -- order never sent", token_id[:14])
             return {
                 "order_id": None, "status": "error",
                 "filled_contracts": 0.0, "avg_fill_price_cents": None,
                 "error": str(e),
             }
-
-        try:
-            resp = self.client.create_and_post_order(args, options, order_type=OrderType.FAK)
+        except RequestRejectedError as e:
+            # A non-success HTTP status -- a confirmed, definitive refusal
+            # (this is what the real 2026-12-12 signature rejection raises).
+            log.warning("[pilot-live] order rejected for token %s...: %s", token_id[:14], e)
+            return {
+                "order_id": None, "status": "rejected",
+                "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                "error": str(e),
+            }
         except Exception as e:
-            # The submit call itself raised -- the exchange may have
-            # received the order anyway (e.g. a timeout after send), so
-            # this must NOT be recorded as 'error' (which would imply
-            # zero risk) nor silently dropped. 'unknown' -- reconciled on
-            # a later poll via a wallet-position lookup (no order_id to
-            # retry a fill-status check against).
+            # Any other submit-time exception (timeout, connection loss,
+            # rate limit, ...) -- the exchange may have received the order
+            # anyway, so this must NOT be 'error' nor silently dropped.
             log.exception(
                 "[pilot-live] submit failed for token %s... -- exchange may have received it", token_id[:14]
             )
@@ -221,65 +239,51 @@ class LiveTrader:
                 "error": str(e),
             }
 
-        order_id = (resp or {}).get("orderID") or (resp or {}).get("id")
-        if not order_id:
-            log.warning("[pilot-live] order rejected for token %s...: %s", token_id[:14], resp)
+        if not getattr(resp, "ok", False):
+            code = getattr(resp, "code", None)
+            message = getattr(resp, "message", None) or str(resp)
+            if code == _FAK_NOT_FILLED_CODE:
+                return {
+                    "order_id": None, "status": "unfilled",
+                    "filled_contracts": 0.0, "avg_fill_price_cents": None,
+                    "error": None,
+                }
+            log.warning("[pilot-live] order rejected for token %s...: %s", token_id[:14], message)
             return {
                 "order_id": None, "status": "rejected",
                 "filled_contracts": 0.0, "avg_fill_price_cents": None,
-                "error": f"no order id in response: {resp}",
+                "error": message,
             }
 
-        try:
-            order = self.client.get_order(order_id)
-        except Exception as e:
-            # The lookup itself failed -- NOT the same as a lookup that
-            # succeeds and reports zero matched. We have a real order_id,
-            # so a later poll's reconciliation can retry this directly.
-            log.warning("[pilot-live] fill-status lookup failed for order %s...: %s", order_id[:12], e)
-            return {
-                "order_id": order_id, "status": "unknown",
-                "filled_contracts": 0.0, "avg_fill_price_cents": None,
-                "error": str(e),
-            }
+        order_id = getattr(resp, "order_id", None)
+        taking_amount = float(getattr(resp, "taking_amount", 0) or 0)
+        making_amount = float(getattr(resp, "making_amount", 0) or 0)
 
-        filled_contracts = 0.0
-        for field in ("size_matched", "matched_amount", "filled_size", "size_filled"):
-            val = (order or {}).get(field)
-            if val is not None:
-                try:
-                    filled_contracts = float(val)
-                except (TypeError, ValueError):
-                    filled_contracts = 0.0
-                break
-
-        if filled_contracts <= 0:
+        if taking_amount <= 0:
             return {
                 "order_id": order_id, "status": "unfilled",
                 "filled_contracts": 0.0, "avg_fill_price_cents": None,
                 "error": None,
             }
 
-        fill_cost_usd = self.get_order_fill_cost_usd(order_id)  # never raises -- 0.0 on its own failure
-        if fill_cost_usd:
-            avg_fill_price_cents = round((fill_cost_usd / filled_contracts) * 100, 4)
+        if making_amount > 0:
+            avg_fill_price_cents = round((making_amount / taking_amount) * 100, 4)
         else:
-            # Amended 2026-12-06 (#1562 review, point 5): contracts ARE
-            # filled but the cost lookup returned 0/failed -- this must
-            # NEVER be None (None/0 downstream reads as $0 exposure and $0
-            # settle PnL, hiding real losses from the kill switch). A BUY
-            # never fills above its own limit price, so the limit is a
-            # safe, conservative (never understates cost) upper bound.
+            # Filled but making_amount is somehow 0/missing -- NEVER None
+            # (None/0 downstream reads as $0 exposure and $0 settle PnL,
+            # hiding real losses from the kill switch). A BUY never fills
+            # above its own max_price, so the limit is a safe, conservative
+            # (never understates cost) upper bound.
             avg_fill_price_cents = float(limit_price_cents)
             log.warning(
-                "[pilot-live] order %s... filled %.4f contracts but cost lookup "
-                "returned 0/failed -- using limit price %sc as the conservative fill price",
-                order_id[:12], filled_contracts, limit_price_cents,
+                "[pilot-live] order %s... filled %.4f contracts but making_amount "
+                "was 0/missing -- using limit price %sc as the conservative fill price",
+                str(order_id)[:12], taking_amount, limit_price_cents,
             )
-        status = "filled" if filled_contracts >= size - 1e-6 else "partial"
+        status = "filled" if taking_amount >= requested_contracts - 1e-6 else "partial"
         return {
             "order_id": order_id, "status": status,
-            "filled_contracts": filled_contracts,
+            "filled_contracts": taking_amount,
             "avg_fill_price_cents": avg_fill_price_cents,
             "error": None,
         }
@@ -301,15 +305,10 @@ class LiveTrader:
         # round(6.325713, 2) == 6.33 > wallet 6.325713 -> "invalid maker amount".
         # Floor to 6.32 stays safely under wallet balance.
         size_floored = math.floor(shares * 100) / 100
-        args = OrderArgs(
-            token_id=token_id,
-            price=round(sell_price_cents / 100, 4),
-            size=size_floored,
-            side="SELL",
+        resp = self.client.place_limit_order(
+            token_id=token_id, price=round(sell_price_cents / 100, 4), size=size_floored, side="SELL",
         )
-        options = self._order_options(token_id)
-        resp = self.client.create_and_post_order(args, options)
-        order_id = resp.get("orderID") or resp.get("id")
+        order_id = getattr(resp, "order_id", None) if getattr(resp, "ok", False) else None
         if not order_id:
             raise RuntimeError(f"Sell order failed: {resp}")
         return order_id, sell_price_cents
@@ -321,12 +320,9 @@ class LiveTrader:
         cancel completed.  Never raises.
         """
         try:
-            order = self.client.get_order(order_id)
-            for field in ("size_matched", "matched_amount", "filled_size", "size_filled"):
-                val = order.get(field)
-                if val is not None:
-                    return float(val)
-            return 0.0
+            order = self.client.get_order(order_id=order_id)
+            size_matched = getattr(order, "size_matched", None)
+            return float(size_matched) if size_matched is not None else 0.0
         except Exception as e:
             log.warning("[live] get_order_fill_size %s... error: %s", order_id[:12], e)
             return 0.0
@@ -339,53 +335,40 @@ class LiveTrader:
         *how many shares* the CLOB's matching engine matched off-chain, but
         not at what price, nor whether that match actually settled on-chain.
         Two distinct failure modes both make ``filled_shares * placed_price``
-        (the #1336 approximation) wrong, sometimes by 50%+ of the stake:
-        (1) a GTC BUY limit order that crosses the spread matches at a
-        *better* price than its limit -- the placed price is only ever an
-        upper bound; (2) Polymarket's CLOB is a hybrid off-chain-match /
-        on-chain-settlement exchange, and a trade that matched off-chain can
-        still fail to settle on-chain (``py_clob_client_v2.client`` already
-        has its own ``FAILED_TRADE_STATUS = "FAILED"`` handling for exactly
-        this, used internally by ``post_order()``'s settlement-hash
-        resolution) -- counting it would overstate real spend.
+        wrong, sometimes by 50%+ of the stake: (1) a GTC BUY limit order
+        that crosses the spread matches at a *better* price than its limit;
+        (2) Polymarket's CLOB is a hybrid off-chain-match/on-chain-
+        settlement exchange, and a trade that matched off-chain can still
+        fail to settle on-chain (``ClobTrade.status == "FAILED"``) --
+        counting it would overstate real spend.
 
-        This walks the order's own ``associate_trades`` (the order's trade
-        ids, same field ``post_order()`` resolves internally) via
-        ``client.get_trades(TradeParams(id=...))``, and sums the cost of
-        *our own leg* of every trade that is NOT ``status == "FAILED"`` --
-        the exchange's own record of what actually executed, captured
-        synchronously at the same call site that already queries fill
-        state (no later reconstruction needed).
+        Issue #1576: migrated off ``get_order``'s ``associate_trades`` +
+        ``client.get_trades(TradeParams(id=...))`` to ``OpenOrder``'s own
+        (deprecated but still populated) ``associate_trades`` field plus
+        ``client.list_account_trades(id=trade_id)`` -- same shape, same
+        maker/taker distinction (issue #1347 below).
 
         Issue #1347: a trade record's top-level ``size``/``price`` describe
         the *taker's* own order and outcome -- correct to use directly only
-        when ``order_id`` IS the taker (``trade["taker_order_id"] ==
+        when ``order_id`` IS the taker (``trade.taker_order_id ==
         order_id``). When our order instead filled as a **maker** leg
         (resting liquidity matched by someone else's taker order --
-        ``trade["trader_side"] == "MAKER"``), the top-level fields belong
-        to the taker's complementary outcome (e.g. YES @ 0.79 for a trade
-        where we supplied NO @ 0.21 -- prices sum to ~1, they are not
-        interchangeable) and must not be used for our own cost. Verified
-        against real production trades for the 3 corrupted rows in the
-        issue (#334/#336/#338): each was a maker fill split across two
-        trade events, and summing the top-level (taker-side) ``size *
-        price`` instead of our own ``maker_orders[]`` leg reproduces the
-        exact ~3.76x/~2.03x overcounts recorded in the DB. This is a
-        wrong-field bug, not a duplicate-row one -- each ``trade_id``
-        resolves to exactly one trade record.
+        ``trade.trader_side == "MAKER"``), the top-level fields belong to
+        the taker's complementary outcome and must not be used for our own
+        cost -- use our own ``trade.maker_orders[]`` leg instead.
         """
         try:
-            order = self.client.get_order(order_id) or {}
+            order = self.client.get_order(order_id=order_id)
         except Exception as e:
             log.warning("[live] get_order_fill_cost_usd %s... order lookup error: %s", order_id[:12], e)
             return 0.0
-        trade_ids = order.get("associate_trades") or []
+        trade_ids = getattr(order, "associate_trades", None) or []
         if not trade_ids:
             return 0.0
         total = 0.0
         for trade_id in trade_ids:
             try:
-                trades = self.client.get_trades(TradeParams(id=trade_id), only_first_page=True)
+                trades = self.client.list_account_trades(id=trade_id).first_page().items
             except Exception as e:
                 log.warning(
                     "[live] get_order_fill_cost_usd %s... trade %s... lookup error: %s",
@@ -393,20 +376,21 @@ class LiveTrader:
                 )
                 continue
             for trade in trades or []:
-                if trade.get("id") != trade_id:
+                if getattr(trade, "id", None) != trade_id:
                     continue
-                if str(trade.get("status") or "").upper() == "FAILED":
+                if str(getattr(trade, "status", "") or "").upper() == "FAILED":
                     continue
-                if trade.get("taker_order_id") == order_id:
+                if getattr(trade, "taker_order_id", None) == order_id:
                     # We were the taker: the top-level fields are our own fill.
-                    legs = [{"matched_amount": trade.get("size"), "price": trade.get("price")}]
+                    legs = [{"matched_amount": getattr(trade, "size", None), "price": getattr(trade, "price", None)}]
                 else:
                     # We were a maker leg (possibly alongside other makers
                     # in the same multi-maker match) -- use only our own
                     # entry in maker_orders, never the taker-side totals.
                     legs = [
-                        m for m in (trade.get("maker_orders") or [])
-                        if m.get("order_id") == order_id
+                        {"matched_amount": getattr(m, "matched_amount", None), "price": getattr(m, "price", None)}
+                        for m in (getattr(trade, "maker_orders", None) or [])
+                        if getattr(m, "order_id", None) == order_id
                     ]
                 if not legs:
                     log.warning(
@@ -450,18 +434,13 @@ class LiveTrader:
         limit_cents = max(1, best_bid_cents - aggression_cents)
         # See sell_position note: floor to never exceed available balance.
         size_floored = math.floor(shares * 100) / 100
-        args = OrderArgs(
-            token_id=token_id,
-            price=round(limit_cents / 100, 4),
-            size=size_floored,
-            side="SELL",
+        resp = self.client.place_limit_order(
+            token_id=token_id, price=round(limit_cents / 100, 4), size=size_floored, side="SELL",
         )
-        options = self._order_options(token_id)
-        resp = self.client.create_and_post_order(args, options)
-        order_id = resp.get("orderID") or resp.get("id")
+        order_id = getattr(resp, "order_id", None) if getattr(resp, "ok", False) else None
         if not order_id:
             raise RuntimeError(f"Sell order failed: {resp}")
-        status = (resp.get("status") or "").lower()
+        status = str(getattr(resp, "status", "") or "").lower()
         if status in ("matched", "filled") or self.check_fill(order_id) == "filled":
             return order_id, limit_cents
         if self.cancel_order(order_id):
@@ -484,14 +463,13 @@ class LiveTrader:
     def cancel_order(self, order_id: str) -> bool:
         """Cancel an open order. Returns True if cancelled.
 
-        Uses py_clob_client_v2's cancel_order API which raises exceptions
-        on failure (network errors, unauthorized, etc.).
+        Issue #1576: ``polymarket-client``'s ``cancel_order`` raises
+        exceptions on failure (network errors, unauthorized, etc.) and
+        returns a ``CancelOrdersResponse`` on success, whose ``.canceled``
+        tuple lists the order ids that were actually cancelled.
         """
-        payload = OrderPayload(orderID=order_id)
-        resp = self.client.cancel_order(payload)
-        # If cancel_order() doesn't raise, treat as successful
-        # Response may be None or a dict depending on exchange response
-        cancelled = resp is not None and not resp.get("error")
+        resp = self.client.cancel_order(order_id=order_id)
+        cancelled = order_id in (getattr(resp, "canceled", None) or ())
         if cancelled and self._db is not None:
             self._db.close_position(order_id)
         return cancelled
@@ -499,8 +477,8 @@ class LiveTrader:
     def check_fill(self, order_id: str) -> Literal["open", "filled", "cancelled"]:
         """Return current status of an order. Never raises."""
         try:
-            order = self.client.get_order(order_id)
-            status = (order.get("status") or "").lower()
+            order = self.client.get_order(order_id=order_id)
+            status = str(getattr(order, "status", "") or "").lower()
             if status in ("matched", "filled"):
                 return "filled"
             if status in ("cancelled", "canceled"):
