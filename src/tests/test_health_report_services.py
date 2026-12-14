@@ -38,6 +38,23 @@ def test_healthy():
     assert not any("[WARN]" in line for line in lines)
 
 
+def test_healthy_prints_only_a_summary_line_not_one_per_unit():
+    """Issue #1581: no per-unit "OK" lines -- just one summary count."""
+    lines, _flags = _run(
+        {"meteoedge.service": _show(), "meteoedge-settle.timer": _show(sub="waiting")},
+        "meteoedge.service loaded active running x\nmeteoedge-settle.timer loaded active waiting y\n")
+    assert not any("meteoedge.service" in line for line in lines)
+    assert not any("meteoedge-settle.timer" in line for line in lines)
+    assert any(line.strip() == "2 unit(s) OK" for line in lines)
+
+
+def test_bad_unit_is_still_printed_alongside_the_summary():
+    lines, _flags = _run(
+        {"meteoedge.service": _show("failed", "failed"), "meteoedge-settle.timer": _show()}, "")
+    assert any("meteoedge.service" in line and "[WARN]" in line for line in lines)
+    assert any(line.strip() == "1 unit(s) OK" for line in lines)
+
+
 def test_failed_unit():
     lines, flags = _run(
         {"meteoedge.service": _show("failed", "failed"), "meteoedge-settle.timer": _show()}, "")
