@@ -507,9 +507,15 @@ WantedBy=timers.target
 - Sends a plain-text email to `andre.freixo.santos@gmail.com` via Gmail SMTP
   (configured in `.env` as `SMTP_USER` / `SMTP_PASS`). If SMTP is not
   configured, logs a warning and exits 0.
-- Emails a structured report with sections for Bot Pulse, Table Liveness,
-  Trading, Data Pipeline, Guardrails, M3 Progress, EMOS Status, Open
-  Blockers, and a one-line Verdict.
+- Emails a structured report with sections for Services, Scheduled Jobs,
+  Connectivity Watchdog, Bot Pulse, Table Liveness, Trading, Data Pipeline,
+  EMOS Status, Errors/silent failures, Log WARNING/ERROR classes, the #1507
+  package-test tracker, Real order book (H4 zone), the H4 Favourite Rule
+  Forward Test, the favourite pilot, and a one-line Verdict. The Guardrails
+  counter section, the M3 Progress section, the 2026-10-11 entry-gate
+  widening experiment's impact tracker, and the per-station shadow-PnL
+  breakdowns were all removed in issue #1581 (closed/superseded features;
+  station-level ROI does not persist out of sample).
 - **Table Liveness (issue #1237):** asserts `poll_runs`, `candidates`,
   `scan_decisions`, `observations`, and `model_forecast_log` have each
   received a write within their expected cadence (`TABLE_LIVENESS_SPECS` in
@@ -537,19 +543,22 @@ sudo journalctl -u meteoedge-health-report.service -f
 tail -f logs/health_report.log
 ```
 
-**Services section of the health report (issue #944):** the first section
-of the report asks systemd about unit health, so a crash-looping or dead unit
-can no longer leave every other line green. For each `.service`/`.timer` in
-`deploy/systemd/` it runs `systemctl show` and prints `[WARN]` if the unit is
-`failed`, is in `auto-restart`, or has `NRestarts` above `UNIT_RESTART_WARN`
-(5) -- a high restart count alarms regardless of the unit's state at sampling
-time. Units shipped in the repo but not installed on the host are skipped. It
-also lists `systemctl list-units 'meteoedge*' --all` and flags any unit on
-the host that is absent from `deploy/systemd/` (unmanaged). Warnings are
-folded into the Verdict line. This needs `systemctl` on the host and the
-`deploy/systemd/` directory beside the code; if either is missing or
-`systemctl` fails, the section prints `(unavailable -- systemctl query error)`
-and the verdict adds "partial data only" instead of crashing the report.
+**Services section of the health report (issue #944, trimmed in #1581):** the
+first section of the report asks systemd about unit health, so a
+crash-looping or dead unit can no longer leave every other line green. For
+each `.service`/`.timer` in `deploy/systemd/` it runs `systemctl show` and
+prints a line **only** for a unit that is `failed`, in `auto-restart`, or has
+`NRestarts` above `UNIT_RESTART_WARN` (5) -- a high restart count alarms
+regardless of the unit's state at sampling time -- plus one summary line
+("N unit(s) OK") for everything healthy; it used to print one line per
+managed unit unconditionally (20 lines of "OK" most days). Units shipped in
+the repo but not installed on the host are skipped. It also lists
+`systemctl list-units 'meteoedge*' --all` and flags any unit on the host that
+is absent from `deploy/systemd/` (unmanaged). Warnings are folded into the
+Verdict line. This needs `systemctl` on the host and the `deploy/systemd/`
+directory beside the code; if either is missing or `systemctl` fails, the
+section prints `(unavailable -- systemctl query error)` and the verdict adds
+"partial data only" instead of crashing the report.
 
 **Log WARNING/ERROR classes section of the health report (issue #1385,
 follow-up to #913):** counts WARNING/ERROR/CRITICAL lines from `logs/*.log`
@@ -571,21 +580,69 @@ the Verdict; no new alerting channel.
   day only. Unparseable records are skipped and counted.
 - Check without emailing: `python -m src.scripts.daily_health_report --dry-run`.
 
-**Scheduled Jobs section of the health report (issue #1422):** a heartbeat
-for the timer-driven jobs `meteoedge-copy-settle`, `-copy-live-settle`,
-`-copy-health`, `-copy-screening` and `-settle`. Per job it prints the last
-trigger (UTC, from `systemctl show <job>.timer -p LastTriggerUSec`), age, and
-the last `Result` of `<job>.service`, with marks `[OVERDUE]` (age above
-`JOB_OVERDUE_FACTOR` = 2x the interval in `SCHEDULED_JOB_INTERVALS_S`),
-`[FAILED]` (non-`success` result or non-zero exit) and `[INACTIVE]` (timer not
-active). Any mark folds into the Verdict as WARN. A job whose timer is not
-installed on the host prints "timer not installed" and never warns; an
-installed timer that has not fired yet prints "never run" without a WARN.
-If `systemctl` fails the section is `(unavailable ...)`/UNKNOWN. The interval
-table must be updated together with the `OnCalendar` of the timer file;
+**Scheduled Jobs section of the health report (issue #1422, expanded in
+#1581):** a heartbeat for every managed timer-driven job (`SCHEDULED_JOB_INTERVALS_S`
+in the script): `meteoedge-archive`, `-capture-forecasts`, `-resolve-outcomes`,
+`-settle`, `-health-report`, `-rotate-logs`, `-purge-retention`, and
+`cryptoedge-resolve`. Per job it prints the last trigger (UTC, from
+`systemctl show <job>.timer -p LastTriggerUSec`), age, and the last `Result`
+of `<job>.service`, with marks `[OVERDUE]` (age above `JOB_OVERDUE_FACTOR` =
+2x the interval in `SCHEDULED_JOB_INTERVALS_S`), `[FAILED]` (non-`success`
+result or non-zero exit), `[INACTIVE]` (timer not active) and `[NEVER RUN]`
+(installed, active, but has never fired -- a WARN since #1581: every job
+here is a long-established production timer, so "never run" is itself the
+anomaly). Any mark folds into the Verdict as WARN. A job whose timer is not
+installed on the host prints "timer not installed" and never warns -- that
+legitimately happens on a dev box. If `systemctl` fails the section is
+`(unavailable ...)`/UNKNOWN. The interval table must be updated together with
+the `OnCalendar`/`OnUnitActiveSec` of the timer file;
 `src/tests/test_health_report_job_heartbeat.py` fails on drift. Check with
 `python -m src.scripts.daily_health_report --dry-run`: healthy means every
 job shows a recent `last=` with `result=success` and no marks.
+
+**EMOS Status section of the health report (issue #1495, compressed in
+#1581):** two lines -- promoted-city count + refresh status (WARN names any
+stale `emos_primary` city), then shadow vs legacy CRPS. The former "Top 5 by
+samples" per-city list is dropped.
+
+**#1507 Package Test Status section of the health report (issue #1521):**
+progress toward the n=150 futility checkpoint and n=400 final decision,
+then overall / by-side / emos_primary-promoted-vs-rest breakdowns and the
+#1543 true-market-date split, all since `ISSUE_1507_T0`. The former
+`[FUTILITY CHECK DUE]` marker (issue #1581) is removed outright rather than
+fixed: it kept showing at 351/150 for weeks because this module has no
+signal for "a human already ran the futility check", only for "n has
+reached it" -- the plain `n/N` counts are the marker now.
+
+**Real order book (H4 zone) section of the health report (issue #1581):**
+placed directly before the H4 Favourite Rule Forward Test section. #1545's
+forward test has only ever been scored against Gamma's displayed/mid price
+(see that section's own added note, "priced at displayed/mid price -- see
+Real order book section"); #1579/#1580 started capturing real top-5
+order-book levels (`*_ask_levels`/`*_bid_levels`, `*_book_status`
+'ok'/'empty'/'error') for brackets displayed in 75-99c. This section reads
+only today's (UTC) and the trailing-7-day `logs/snapshots.*.jsonl[.gz]`
+files via its own streaming, file-level-date-pruned reader (memory-bounded
+like `favourite_rule_eval.load_snapshots`, but keeping the book fields that
+module's own projection drops) and reports:
+1. **Capture health (24h):** per-side `ok`/`empty`/`error`/`missing`
+   `book_status` counts for rows displayed in 75-99c on either side. WARNs
+   into the Verdict if `ok` is below 80% of in-zone row x side observations,
+   or if not a single row has any book status at all (a silent capture
+   outage).
+2. **Spread (7d):** for in-zone, `book_status='ok'` sides, `(best ask x 100 -
+   displayed price)` in cents -- median/mean/p75 by band (75-84/85-89/90-97/
+   98-99) -- plus the share fillable at the displayed price.
+3. **H4 Rule A at the real ask:** the forward test's own Rule A
+   first-qualifying entries, recomputed with cost = best real ask (same fee
+   as the evaluator) for entries whose chosen side has `book_status='ok'`,
+   reusing `favourite_rule_eval`'s `select_first_qualifying_entries`/
+   `build_trade_rows`/`clustered_bootstrap`/`fee_fraction` unchanged. Prints
+   mean ROI / 95% CI / p5 at the real ask next to the same stats at the
+   displayed price on the same subset, plus the share not fillable under
+   the rule (best ask > 97c, or an empty book).
+Never writes anywhere, and never changes `favourite_rule_eval`'s own
+outputs. Check with `python -m src.scripts.daily_health_report --dry-run`.
 
 #### meteoedge-purge-retention.service / meteoedge-purge-retention.timer
 

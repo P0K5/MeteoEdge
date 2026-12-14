@@ -1,16 +1,18 @@
 """Daily health report email for MeteoEdge.
 
 Gathers a snapshot of bot health, trading activity, data pipeline status,
-guardrail events, EMOS progress, the impact of the 2026-10-11 entry-gate
-widening experiment (MAX_CONFIDENCE_YES_FOR_NO 0.05->0.10 + the first
-emos_primary promotions) -- overall and broken down per station -- and
-standing progress tracking for the #1507 pre-registered package test
-(#1521), then emails it as a plain-text report via SMTP.
+EMOS progress, real order-book health for the H4 forward test's trading
+zone, and standing progress tracking for the #1507 pre-registered package
+test (#1521), then emails it as a plain-text report via SMTP.
 
 The M3 remediation-plan metrics and their open-blocker checklist (#885/#897/
-#893) are retired from this report now that the weather-trading thesis is
-closed (M3/M3d, 2026-08-28/2026-10-03) -- their functions and tests remain in
-this module for now, just unused here, rather than deleted outright.
+#893), the 2026-10-11 entry-gate widening experiment's impact tracker, the
+per-station shadow-PnL breakdowns, and the Guardrails counter section are
+retired from this report now that the weather-trading thesis is closed
+(M3/M3d, 2026-08-28/2026-10-03) and station-level ROI was shown not to
+persist out of sample (#1545 deep dive, issue #1581) -- their functions and
+tests are deleted outright, not merely unregistered, per #1581's `git grep`
+check that nothing outside this module and its own tests used them.
 
 Usage::
 
@@ -55,8 +57,24 @@ if str(_HERE.parents[1]) not in sys.path:
 
 from src.logging_config import setup_logging  # noqa: E402
 from src.data.log_error_classes import section as _build_log_errors  # noqa: E402
-from src.scripts.favourite_rule_eval import section as _build_favourite_rule_status  # noqa: E402
+from src.scripts.favourite_rule_eval import (  # noqa: E402
+    DEFAULT_FEE_RATE as _H4_DEFAULT_FEE_RATE,
+    ENTRY_HI_CENTS as _H4_ENTRY_HI_CENTS,
+    ISSUE_1545_FINAL_N,
+    _fmt_pct as _fmt_roi_pct,
+    _file_date as _h4_file_date,
+    _parse_ts as _h4_parse_ts,
+    build_trade_rows as _h4_build_trade_rows,
+    clustered_bootstrap as _h4_clustered_bootstrap,
+    load_outcomes as _h4_load_outcomes,
+    section as _build_favourite_rule_status,
+    select_first_qualifying_entries as _h4_select_first_qualifying_entries,
+)
 from src.strategy.favourite_pilot import section as _build_favourite_pilot_status  # noqa: E402
+from src.strategy.scanner import (  # noqa: E402
+    H4_ZONE_ASK_MAX_CENTS, H4_ZONE_ASK_MIN_CENTS, _ask_in_h4_zone as _in_h4_zone,
+)
+from src.utils.log_rotation import _read_jsonl_file, rotated_sources  # noqa: E402
 
 #: Start of the M3 clean-data collection window, and the date station-days are
 #: counted from. This has moved TWICE as probability defects landed mid-window
@@ -68,20 +86,9 @@ from src.strategy.favourite_pilot import section as _build_favourite_pilot_statu
 #: contaminated. Keep in step with docs/REMEDIATION_PLAN.md's M3 section.
 M3_CLEAN_DATA_CLOCK_START = "2026-08-06"
 
-#: Date the entry-gate widening experiment landed: MAX_CONFIDENCE_YES_FOR_NO
-#: raised 0.05 -> 0.10 and the first batch of cities promoted to emos_primary
-#: (2026-10-10/11, same change). "Since the change" figures in this report
-#: anchor here rather than a rolling window, so the sample grows every day
-#: this report runs instead of resetting to "last 24h" each time. Settlement
-#: lags entry by ~1-2 days (settle.py runs as a daily batch), so a trade's
-#: absence from "settled" counts here is expected for the last day or two,
-#: not evidence of a stuck pipeline.
-PARAM_CHANGE_DATE = "2026-10-11T00:00:00"
-
-#: Cities promoted to emos_primary as part of the same change -- used to
-#: split "is the promotion itself paying off" from the gate-widening effect,
-#: which otherwise land in the same window and would be impossible to tell
-#: apart.
+#: Cities promoted to emos_primary as part of the 2026-10-11 entry-gate
+#: change -- used by the #1507 package-test section to split "is the
+#: promotion itself paying off" from the rest of the book.
 EMOS_PRIMARY_PROMOTED_CITIES = (
     "Miami", "Seoul", "Kuala Lumpur", "Singapore",
     "Panama City", "London", "Paris",
@@ -124,7 +131,22 @@ POLL_STALE_MINUTES = 60
 # issue #914: warn if fewer than this fraction of expected polls landed in
 # the last 24h, even if the most recent single poll was fine.
 POLL_COUNT_WARN_RATIO = 0.7
-WIN_RATE_N = 20
+
+# issue #1581: the Real order book (H4 zone) section's capture-health check.
+# Below this fraction of in-zone rows (24h) actually getting a
+# book_status='ok' outcome on either side, a WARN is folded into the
+# Verdict -- a silent capture outage (ENABLE_CLOB_ENRICHMENT-style, or the
+# #1579/#1580 batched fetch silently failing) must never still read
+# "Healthy".
+H4_BOOK_CAPTURE_OK_WARN_RATIO = 0.8
+#: (lo, hi, label) cents bands for the spread table -- issue #1581's own
+#: split, a finer cut of the capture zone than favourite_rule_eval's own
+#: 80-84/85-89/90-97 (that module never sees 98-99c, since its own entry
+#: band tops out at 97c).
+H4_SPREAD_BANDS: "tuple[tuple[int, int, str], ...]" = (
+    (H4_ZONE_ASK_MIN_CENTS, 84, "75-84"), (85, 89, "85-89"),
+    (90, _H4_ENTRY_HI_CENTS, "90-97"), (98, H4_ZONE_ASK_MAX_CENTS, "98-99"),
+)
 
 # issue #1495 requirement 6: staleness safety net for promoted cities'
 # emos_primary coefficients. The daily refresh (scripts/run_emos_shadow.py
@@ -136,7 +158,6 @@ WIN_RATE_N = 20
 # #1495 incident itself, where frozen 2026-10-10 coefficients went
 # unnoticed for three weeks.
 EMOS_PRIMARY_STALENESS_WARN_DAYS = 7
-EMOS_MIN_SAMPLES_PROMOTION = 60
 
 # issue #1237: `scan_decisions` stopped receiving writes on 2026-08-28 and
 # nothing here noticed for a month, because every existing check reads a
@@ -404,8 +425,7 @@ def _build_table_liveness(db, today: datetime) -> "tuple[list[str], dict]":
     (mirroring ``_build_bot_health``'s own gap arithmetic). A table with zero
     rows reports as "no rows ever" rather than crashing on
     ``datetime.fromisoformat(None)`` -- absent data must WARN, not be
-    silently skipped (same principle as ``_ladder_mass`` returning ``None``
-    rather than reading as a healthy ladder).
+    silently skipped.
 
     Returns ``(lines, flags)``. ``flags["status"]`` is ``OK`` / ``WARN`` and
     ``flags["details"]`` carries one human-readable string per stale table
@@ -456,7 +476,13 @@ def _build_table_liveness(db, today: datetime) -> "tuple[list[str], dict]":
 
 
 def _build_trading(db, today: datetime) -> list[str]:
-    """Live/shadow trades, P&L, open positions, win rate, daily PnL."""
+    """Live/shadow trades, P&L, open positions.
+
+    Issue #1581: dropped "Win rate (last 20 settled, all-time)" and "Daily
+    PnL: N/A" -- both describe the closed weather live book and read as
+    misleading noise now that it has no live trading of its own (the
+    favourite pilot has its own win-rate/PnL reporting in its own section).
+    """
     lines = ["Trading (last 24h UTC)", "-" * 20]
     try:
         since = (today - timedelta(hours=24)).isoformat()
@@ -489,32 +515,6 @@ def _build_trading(db, today: datetime) -> list[str]:
         ).fetchone()
         open_count, exposure = (pos_row[0], pos_row[1]) if pos_row else (0, 0)
         lines.append(f"  Open positions: {open_count}, exposure {_fmt_pnl(exposure)}")
-
-        # Win rate over last N settled live trades
-        wr_rows = db._conn.execute(
-            "SELECT pnl FROM trades "
-            "WHERE mode='live' AND settled_at IS NOT NULL AND pnl IS NOT NULL "
-            "ORDER BY settled_at DESC LIMIT ?",
-            (WIN_RATE_N,),
-        ).fetchall()
-        if wr_rows and len(wr_rows) >= 5:
-            wins = sum(1 for (pnl_val,) in wr_rows if pnl_val > 0)
-            wr = wins / len(wr_rows)
-            # issue #914 defect 4: this query has no time filter -- it's the
-            # last N settled live trades all-time, not "last 24h". Label it
-            # accordingly so it doesn't read as today's win rate.
-            lines.append(f"  Win rate (last {len(wr_rows)} settled, all-time): {_fmt_pct(wr)} ({wins}/{len(wr_rows)})")
-        else:
-            lines.append(f"  Win rate:      <5 settled trades -- N/A")
-
-        # Daily PnL
-        today_str = today.strftime("%Y-%m-%d")
-        daily_row = db._conn.execute(
-            "SELECT daily_pnl FROM risk_state WHERE trade_date = ?",
-            (today_str,),
-        ).fetchone()
-        daily_pnl = daily_row[0] if daily_row else None
-        lines.append(f"  Daily PnL:     {_fmt_pnl(daily_pnl)}")
 
     except Exception:
         log.exception("Trading health query failed")
@@ -569,227 +569,6 @@ def _build_pipeline(db, today: datetime) -> list[str]:
         lines.append("  (unavailable -- query error)")
     lines.append("")
     return lines
-
-
-def _build_guardrails(db, today: datetime) -> list[str]:
-    """Cap, correction, forced-exit, entry-guard event counts."""
-    lines = ["Guardrails (last 24h)", "-" * 14]
-    try:
-        since = (today - timedelta(hours=24)).isoformat()
-
-        cap_cnt = db._conn.execute(
-            "SELECT COUNT(*) FROM guardrail_events "
-            "WHERE event_type='cap_applied' AND ts >= ?",
-            (since,),
-        ).fetchone()[0]
-        corr_cnt = db._conn.execute(
-            "SELECT COUNT(*) FROM guardrail_events "
-            "WHERE event_type='correction_applied' AND ts >= ?",
-            (since,),
-        ).fetchone()[0]
-        forced_cnt = db._conn.execute(
-            "SELECT COUNT(*) FROM trades "
-            "WHERE close_reason IN ('forced_exit','stop_loss') AND ts >= ?",
-            (since,),
-        ).fetchone()[0]
-        entry_cnt = db._conn.execute(
-            "SELECT COUNT(*) FROM guardrail_events "
-            "WHERE event_type='entry_guard_block' AND ts >= ?",
-            (since,),
-        ).fetchone()[0]
-
-        lines.append(
-            f"  Cap: {cap_cnt:>5}   |  Correction: {corr_cnt:>5}   |  "
-            f"Forced exits: {forced_cnt:>5}   |  Entry blocks: {entry_cnt:>5}"
-        )
-    except Exception:
-        log.exception("Guardrail query failed")
-        lines.append("  (unavailable -- query error)")
-    lines.append("")
-    return lines
-
-
-def _ladder_mass(since_date: str) -> "dict[str, float] | None":
-    """Ladder mass conservation over ``bracket_evals`` -- the gate's own source.
-
-    **The check whose absence cost two weeks.** #917 (degF ladders integrated
-    at half width, sum 0.53) and #920 (truncation without renormalisation, sum
-    0.80) both reached production and survived for weeks. Both were visible in
-    a single number -- SUM(p_yes_raw) over a ladder -- from the day they
-    landed, and nothing was watching it.
-
-    **Reads ``bracket_evals``, deliberately not ``scan_decisions``.** Three
-    successive attempts to make the upsert table work all failed, and the
-    reason is structural rather than a query bug: ``scan_decisions`` keeps one
-    row per (station, ticker, date), so once a market stops being written to,
-    its row sits there indefinitely carrying whatever it last held. On
-    2026-08-06 it froze KORD's 08-06 ladder at the 11:39 poll while
-    ``bracket_evals`` had 12:00 through 15:00, all conserving. No grouping,
-    coherence guard or clock filter recovers a snapshot the table no longer
-    holds.
-
-    ``bracket_evals`` is append-only and hourly-deduped (#826): one coherent
-    ladder per snapshot, never overwritten. It is also **what the M3 gate
-    scores**, so a monitor built on it measures the population the verdict will
-    actually be computed over -- which is the property that matters, and the
-    one the previous versions kept failing to have.
-
-    Ladders are keyed by (station, poll_ts, settlement_date, is_next_day),
-    matching ``m3_window_diagnostics``. ``is_next_day`` belongs in the key
-    because a station can carry a same-day and a next-day ladder in the same
-    poll; pooling them sums two distributions and manufactures a mass excess
-    that is not there.
-
-    Returns ``None`` when there is nothing to measure -- absent data must not
-    read as a healthy ladder.
-    """
-    try:
-        from src.scripts.bss_market_vs_model_report import load_bracket_eval_rows
-        rows = load_bracket_eval_rows()
-    except Exception:
-        log.exception("bracket_evals read failed")
-        return None
-
-    groups: "dict[tuple, list[dict]]" = {}
-    for r in rows:
-        ts = r.get("ts") or ""
-        if ts[:10] < since_date:
-            continue
-        if r.get("p_yes_raw") is None:
-            continue
-        key = (r.get("station"), ts, (r.get("end_date") or "")[:10],
-               r.get("is_next_day_flag"))
-        groups.setdefault(key, []).append(r)
-
-    # A ladder missing an open-ended tail bracket cannot reach 1.0 however
-    # correct the arithmetic -- the market offered nowhere for that mass to go.
-    # Excusing it is not optional politeness: next-day markets are listed
-    # incrementally, so judging them fires most mornings, and a daily email
-    # that cries wolf is a daily email nobody reads. Same rule and the same
-    # implementation as m3_window_diagnostics, so the two agree by construction
-    # rather than by two people remembering to keep them in step.
-    #
-    # Lazy import: m3_window_diagnostics imports M3_CLEAN_DATA_CLOCK_START from
-    # this module, so a top-level import here would be circular.
-    from src.scripts.m3_window_diagnostics import MASS_LOW, ladder_stats
-
-    totals, n_excused = [], 0
-    for brackets in groups.values():
-        # A part-listed ladder is not evidence of leaking mass; require enough
-        # brackets that the sum means something.
-        if len(brackets) < 5:
-            continue
-        stats = ladder_stats(brackets)
-        if stats["mass"] is None:
-            continue
-        if stats["coverage_limited"] and stats["mass"] < MASS_LOW:
-            n_excused += 1
-            continue
-        totals.append(stats["mass"])
-    if not totals:
-        return None
-    return {
-        "mean": sum(totals) / len(totals),
-        "n_excused": n_excused,
-        # The worst ladder matters more than the mean: a defect confined to one
-        # station or ladder shape is exactly what a mean hides, which is how
-        # #917 stayed invisible while degC ladders looked fine.
-        "worst": min(totals),
-        "n_ladders": len(totals),
-        "n_deficient": sum(1 for t in totals if t < 0.90),
-    }
-
-
-#: WARN when the high rail sits at or above this fraction of its structural
-#: ceiling (``1 / ladder_size`` -- see ``post_fix_model_health
-#: .structural_high_rail_ceiling``). 50% is a judgment call, not a measured
-#: baseline -- unlike the ceiling itself, no population gives a "correct"
-#: cutoff between "far below" and "at" the ceiling. It is deliberately loose:
-#: the ceiling comparison is the population-robust half of the old metric, so
-#: this only needs to catch a share that is clearly *trending toward* maximal
-#: overconfidence, not pin an exact number. Verified against production
-#: (2026-08-10, clean window): actual 1.1% / ceiling 9.1% = 12% -> [OK].
-HIGH_RAIL_WARN_RATIO = 0.5
-
-
-def _rail_and_artifact(since_date: str) -> "dict | None":
-    """High-rail-vs-structural-ceiling and interior-zero-gap indicators.
-
-    Reuses ``post_fix_model_health``'s own computation over ``bracket_evals``
-    -- the gate's population, same source as ``_ladder_mass`` above -- rather
-    than a second implementation (issue #969). The version this replaces
-    queried ``scan_decisions`` and thresholded a FULL bracket ladder (mostly
-    far-out-of-the-money brackets that legitimately sit near a rail) against
-    ``rail_pct < 20`` / ``zero_pct < 10`` -- Pass-1's GATE-SELECTED baselines.
-    A full ladder can essentially never clear ``rail_pct < 20``: an 11-bracket
-    ladder has at most one bracket that can resolve YES, so a ~58% low-rail
-    share is the CORRECT behaviour, not a fault. That produced an
-    unconditional daily ``[WARN]`` that disagreed with ``post_fix_model_health``
-    on the same data. See that module's docstring and ``BASELINE_*``
-    constants for the full population-mismatch account.
-
-    Also conflates the two rails: ``post_fix_model_health`` is explicit that
-    only the HIGH rail is population-robust (it has a computable ceiling,
-    ``1 / ladder_size``, because a station-day has exactly one daily high);
-    the low rail is population-driven and not comparable across ladders. This
-    reports the high rail against its ceiling and drops the low-rail sum.
-
-    The raw ``p_yes_raw == 0.0`` share is likewise population-confounded --
-    most exact zeros on a full ladder are the envelope correctly pricing an
-    unreachable bracket (see ``post_fix_model_health.zero_artifact_rate``'s
-    docstring for its own "two earlier, wrong versions" account). The
-    structural invariant that replaced it -- an exact zero with non-zero
-    brackets on BOTH sides in sorted bracket order, which no finite envelope
-    can produce -- needs no baseline and no population assumption, so that is
-    what is surfaced here instead.
-
-    Returns ``None`` when there is nothing to measure -- absent data must not
-    read as healthy (mirrors ``_ladder_mass``).
-    """
-    try:
-        from src.scripts.bss_market_vs_model_report import load_bracket_eval_rows
-        raw_rows = load_bracket_eval_rows()
-    except Exception:
-        log.exception("bracket_evals read failed")
-        return None
-
-    # Poll time, not settlement date -- matching `_ladder_mass` above.
-    # Contamination is a property of when the probability was computed, not
-    # when the market resolved (#941); a bracket polled before the clock
-    # start but settling after it must still be excluded.
-    rows = [r for r in raw_rows if (r.get("ts") or "")[:10] >= since_date]
-    if not rows:
-        return None
-
-    from src.scripts.post_fix_model_health import (
-        interior_zero_violations, rail_concentration, structural_high_rail_ceiling)
-
-    # post_fix_model_health's checks read `settlement_date` / `poll_ts`;
-    # `bss_market_vs_model_report.load_bracket_eval_rows` renames those to
-    # `end_date` / `ts` (see its own docstring). Map the field names rather
-    # than forking the computation to match this caller.
-    mapped = [{**r, "settlement_date": r.get("end_date"), "poll_ts": r.get("ts")}
-              for r in rows]
-
-    rails = rail_concentration(mapped)
-    if not rails["n"]:
-        return None
-    ceiling = structural_high_rail_ceiling(mapped)
-    inv = interior_zero_violations(mapped)
-    return {
-        "n": rails["n"],
-        "high_rail_share": rails["high_rail_share"],
-        "middle_share": rails["middle_share"],
-        "ceiling": ceiling,
-        "n_violations": inv["n_violations"],
-        "n_ladders_checked": inv["n_ladders_checked"],
-        "violation_rate": inv["violation_rate"],
-    }
-
-
-def _scoreable_station_days(since_date: str) -> int:
-    """Count of distinct scoreable station-days -- see ``_scoreable_pairs``."""
-    return len(_scoreable_pairs(since_date))
 
 
 def _marginal_accrual(pairs: "set[tuple[str, str]]",
@@ -862,9 +641,9 @@ def _scoreable_pairs(since_date: str,
     double-counts it -- which produced a "113/300, gate on 08-11" reading
     against a true 85/300 and a mid-August date.
 
-    Reads ``bracket_evals`` for the same reason ``_ladder_mass`` does: it is
-    append-only and is what the gate scores, while ``scan_decisions`` upserts
-    on (station, ticker, date) and holds whatever a market last wrote. This
+    Reads ``bracket_evals``: it is append-only and is what the gate scores,
+    while ``scan_decisions`` upserts on (station, ticker, date) and holds
+    whatever a market last wrote. This
     count used to read ``scan_decisions`` even after #943 moved the mass check
     off it -- the two sat eight lines apart, disagreeing.
 
@@ -935,146 +714,12 @@ def _scoreable_pairs(since_date: str,
     return pairs
 
 
-def _build_m3_progress(db, today: datetime) -> "tuple[list[str], dict]":
-    """M3 station-day accrual and leading indicators.
-
-    Returns ``(lines, flags)``. The section carries THREE independently
-    WARN-able indicators -- ladder mass, high rail vs. structural ceiling,
-    and interior-zero gaps -- so ``flags`` reports each one under its own
-    key (``mass_status`` / ``rail_status`` / ``gaps_status``, each
-    ``OK / WARN / UNKNOWN``) instead of a single section-wide marker.
-    ``_build_verdict`` reads these directly so a WARN on one indicator is
-    never misattributed to another (issue #972: a bare ``"[WARN]" in
-    m3_text`` scan named every WARN in this section "artifact rate high",
-    even when it was actually the mass or rail indicator that tripped).
-    """
-    lines = ["M3 Progress", "-" * 10]
-    flags: dict = {
-        "mass_status": "UNKNOWN",
-        "rail_status": "UNKNOWN",
-        "gaps_status": "UNKNOWN",
-    }
-    try:
-        since = (today - timedelta(hours=24)).isoformat()
-
-        # Mass conservation FIRST: it qualifies everything below it. A
-        # station-day counted while ladders are leaking mass is a contaminated
-        # station-day, and reporting the count above the health check is what
-        # let "121% -- power bar met" mean nothing on 2026-08-04.
-        # Never earlier than the clean-data clock: ladders polled before it
-        # came from a pre-#920 model and would warn forever.
-        mass = _ladder_mass(max(since[:10], M3_CLEAN_DATA_CLOCK_START))
-        if mass is None:
-            lines.append("  Ladder mass:   (no ladders in 24h -- cannot assess)")
-            mass_ok = False
-            flags["mass_status"] = "UNKNOWN"
-        else:
-            mass_ok = 0.95 <= mass["mean"] <= 1.05 and mass["n_deficient"] == 0
-            flags["mass_status"] = "OK" if mass_ok else "WARN"
-            lines.append(
-                f"  Ladder mass:   {mass['mean']:.3f} mean, {mass['worst']:.3f} worst "
-                f"({mass['n_deficient']}/{mass['n_ladders']} deficient) "
-                f"{'[OK]' if mass_ok else '[WARN]'}"
-            )
-            if mass.get("n_excused"):
-                lines.append(f"                 ({mass['n_excused']} short ladder(s) "
-                             "excused -- no open-ended tail bracket)")
-            if not mass_ok:
-                lines.append("                 ^ probabilities are leaking mass "
-                             "(cf. #917, #920) -- station-days below are NOT clean")
-
-        # Station-days accrue from the CLEAN-DATA CLOCK, which has moved twice
-        # as probability defects landed mid-window (#917 on 2026-08-01, #920 on
-        # 2026-08-05). Counting from an out-of-date start is not a cosmetic
-        # error: on 2026-08-04 this reported "362/300 (121%)" -- i.e. run the
-        # gate -- against a window that was 100% contaminated.
-        clock_start = M3_CLEAN_DATA_CLOCK_START
-        pairs = _scoreable_pairs(clock_start)
-        station_days = len(pairs)
-
-        pct = station_days / 300 * 100
-        # MARGINAL, not average. An average is inflated forever by the opening
-        # day, which opens two settlement dates at once -- it read 42/day and
-        # then 38/day against a measured 28, which is three days of optimism
-        # on the date the gate gets planned around. Erring early is the bad
-        # direction: it invites running the gate before it can decide anything.
-        rate = _marginal_accrual(pairs)
-        days_to_bar = (max(0, -(-(300 - station_days) // rate)) if rate > 0
-                       else None)
-
-        lines.append(f"  Station-days:  {station_days}/300 ({pct:.0f}%) "
-                     f"scoreable, since {clock_start}")
-        # Outcome resolution is not done here -- it needs Gamma/METAR and this
-        # runs daily by email. The gate counts only station-days whose outcomes
-        # RESOLVED, which on 2026-08-10 was 81 against 111 here, so this is an
-        # upper bound and the bar is reached later than it implies.
-        lines.append("                 ^ pre-resolution upper bound; the gate "
-                     "scores only resolved station-days (~25-30% fewer)")
-        if days_to_bar is None:
-            lines.append("  Accrual rate:  no scoreable rows yet -- bar date unknown")
-        else:
-            lines.append(f"  Accrual rate:  ~{rate:.0f}/day -> power bar "
-                         f"~{today.strftime('%b %d')} + {days_to_bar}d")
-        if station_days >= 300 and not mass_ok:
-            lines.append("                 ^ bar met on COUNT only -- ladder mass is "
-                         "not clean, so the gate must NOT run")
-
-        # Leading indicators: high rail vs. its structural ceiling, and
-        # interior-zero ladder-gap violations -- both computed from
-        # `bracket_evals` (the gate's population, same source and clean-data
-        # clock as the ladder-mass check above) by reusing
-        # `post_fix_model_health`'s own functions. See `_rail_and_artifact`
-        # for why this replaced a `scan_decisions` query thresholded against
-        # gate-selected Pass-1 baselines (issue #969).
-        indicators = _rail_and_artifact(clock_start)
-
-        if indicators is None:
-            # No data reading as perfect health is the same failure the
-            # ladder-mass check above exists to prevent -- say there is
-            # nothing to measure instead.
-            lines.append("  Rail / artifact: (no brackets in 24h -- cannot assess)")
-            lines.append("")
-            return lines, flags
-
-        ceiling = indicators["ceiling"]
-        high_rail = indicators["high_rail_share"]
-        if ceiling:
-            ratio = (high_rail / ceiling) if high_rail is not None else None
-            rail_ok = ratio is not None and ratio < HIGH_RAIL_WARN_RATIO
-            flags["rail_status"] = "OK" if rail_ok else "WARN"
-            lines.append(
-                f"  High rail (bracket_evals, >= 0.95): {_fmt_pct(high_rail)} vs "
-                f"{_fmt_pct(ceiling)} structural ceiling "
-                f"({ratio:.0%} of it) {'[OK]' if rail_ok else '[WARN]'}"
-            )
-        else:
-            # Ladder size undeterminable -- no ceiling to compare against.
-            # Cannot judge, so do not print a pass/fail tag either, and do
-            # not treat it as OK for the verdict -- it was simply not
-            # evaluated.
-            flags["rail_status"] = "UNKNOWN"
-            lines.append(f"  High rail (bracket_evals, >= 0.95): {_fmt_pct(high_rail)} "
-                         f"(ladder size unknown -- no ceiling to compare against)")
-
-        n_violations = indicators["n_violations"]
-        n_ladders_checked = indicators["n_ladders_checked"]
-        zero_ok = n_violations == 0
-        flags["gaps_status"] = "OK" if zero_ok else "WARN"
-        lines.append(
-            f"  Interior-zero gaps: {n_violations} of {n_ladders_checked} ladders "
-            f"({_fmt_pct(indicators['violation_rate'])}) {'[OK]' if zero_ok else '[WARN]'}"
-        )
-
-    except Exception:
-        log.exception("M3 progress query failed")
-        lines.append("  (unavailable -- query error)")
-    lines.append("")
-    return lines, flags
-
-
 def _build_emos_progress(db, today: datetime) -> "tuple[list[str], dict]":
-    """EMOS shadow status, CRPS comparison, promotion readiness, and the
-    emos_primary staleness safety net (issue #1495 requirement 6).
+    """EMOS shadow status, CRPS comparison, and the emos_primary staleness
+    safety net (issue #1495 requirement 6) -- compressed to 2 content lines
+    (issue #1581): promoted-city count + refresh status, then shadow vs
+    legacy CRPS. The per-city "Top 5 by samples" list is dropped; the #1507
+    section below already tracks promotion-readiness detail that matters.
 
     Returns ``(lines, flags)``. ``flags["status"]`` is ``WARN`` when any city
     currently promoted to ``emos_primary`` (``emos_mode_override`` table) has
@@ -1091,7 +736,7 @@ def _build_emos_progress(db, today: datetime) -> "tuple[list[str], dict]":
     lines = ["EMOS Status", "-" * 10]
     flags: dict = {"status": "OK", "details": []}
 
-    # --- Staleness safety net for promoted cities (requirement 6) ---------
+    # --- Line 1: promoted-city count + refresh status (requirement 6) -----
     try:
         promoted = sorted(db.get_cities_with_effective_mode("emos_primary"))
         if promoted:
@@ -1108,35 +753,25 @@ def _build_emos_progress(db, today: datetime) -> "tuple[list[str], dict]":
                 if age_days > EMOS_PRIMARY_STALENESS_WARN_DAYS:
                     stale.append(f"{city}: emos_primary {age_days:.1f}d stale")
 
-            lines.append(f"  Promoted (emos_primary): {len(promoted)} cities")
             if stale:
                 flags["status"] = "WARN"
                 flags["details"] = [f"emos_primary stale -- {s}" for s in stale]
-                for s in stale:
-                    lines.append(f"  [WARN] {s}")
+                lines.append(
+                    f"  Promoted (emos_primary): {len(promoted)} cities, "
+                    f"[WARN] {len(stale)} stale: " + "; ".join(stale)
+                )
             else:
                 lines.append(
-                    f"  [OK] all promoted cities refreshed within "
+                    f"  Promoted (emos_primary): {len(promoted)} cities, "
+                    f"[OK] all promoted cities refreshed within "
                     f"{EMOS_PRIMARY_STALENESS_WARN_DAYS}d"
                 )
     except Exception:
         log.exception("EMOS primary staleness check failed")
         lines.append("  (emos_primary staleness check unavailable -- query error)")
 
-    # --- Shadow progress / CRPS comparison ---------------------------------
+    # --- Line 2: shadow vs legacy CRPS -------------------------------------
     try:
-        # Get list of cities with EMOS shadow coefficients
-        city_rows = db._conn.execute(
-            "SELECT DISTINCT city FROM emos_calibration WHERE model_mode='emos_shadow'"
-        ).fetchall()
-        cities = [r[0] for r in city_rows]
-
-        if not cities:
-            lines.append("  No cities in emos_shadow yet")
-            lines.append("")
-            return lines, flags
-
-        # Aggregate CRPS comparison (emos_shadow vs legacy model_mode)
         shadow_row = db._conn.execute(
             "SELECT AVG(crps_score), COUNT(*) "
             "FROM emos_crps_log WHERE model_mode='emos_shadow'"
@@ -1146,26 +781,13 @@ def _build_emos_progress(db, today: datetime) -> "tuple[list[str], dict]":
             "FROM emos_crps_log WHERE model_mode='legacy'"
         ).fetchone()
         if shadow_row and shadow_row[0] is not None:
-            shadow_crps, n_shadow = shadow_row
-            legacy_crps, n_legacy = legacy_row if legacy_row else (None, 0)
+            shadow_crps, _n_shadow = shadow_row
+            legacy_crps, _n_legacy = legacy_row if legacy_row else (None, 0)
             delta = (legacy_crps or 0) - (shadow_crps or 0)  # positive = EMOS better
             arrow = "OK" if delta > 0 else "watch"
             lines.append(f"  Shadow CRPS:    {shadow_crps:.2f} vs legacy {legacy_crps:.2f} ({arrow} d={delta:+.2f})")
-
-        # Top 5 cities by CRPS sample count (closest to promotion)
-        sample_rows = []
-        for (city,) in city_rows:
-            cnt = db.get_emos_crps_count(city)
-            sample_rows.append((city, cnt))
-        sample_rows.sort(key=lambda x: -x[1])
-
-        lines.append(f"  Cities:         {len(cities)} in shadow")
-        lines.append("  Top 5 by samples:")
-        for city, cnt in sample_rows[:5]:
-            remaining = max(0, EMOS_MIN_SAMPLES_PROMOTION - cnt)
-            status = "READY" if remaining == 0 else f"{remaining}d to promo"
-            lines.append(f"    {city:<20} {cnt:>3}/{EMOS_MIN_SAMPLES_PROMOTION}  {status}")
-
+        else:
+            lines.append("  Shadow CRPS:    no cities in emos_shadow yet")
     except Exception:
         log.exception("EMOS progress query failed")
         lines.append("  (unavailable -- query error)")
@@ -1173,163 +795,27 @@ def _build_emos_progress(db, today: datetime) -> "tuple[list[str], dict]":
     return lines, flags
 
 
-#: (is_next_day value, section label, SQL predicate on trades.is_next_day).
-#: Next-day evaluations are shadow-only by design -- they can never go live
-#: -- and since 2026-10-11 have moved in the *opposite* direction from the
-#: live-eligible same-day book (#1450). Reporting one pooled number hides
-#: that same-day is clearly profitable; splitting them is the whole point
-#: of this function.
-_SAME_DAY_NEXT_DAY_CUTS = (
-    (0, "Same-day (live-eligible)"),
-    (1, "Next-day (research, shadow-only)"),
-)
-
-
-def _build_param_change_impact(db, today: datetime) -> list[str]:
-    """Shadow PnL/win-rate since the entry-gate widening experiment landed.
-
-    Split same-day (live-eligible) vs next-day (shadow-only research, can
-    never go live -- #1450) first, since pooling them makes a clearly
-    profitable same-day book look like a breakeven wash. Within each split,
-    three cuts, in order: the whole shadow book since the change (context),
-    the specific NO/p_yes-0.05-0.10 pocket the gate change itself opened up
-    (the thing actually being tested), and the 7 emos_primary-promoted
-    cities (a *different* change that landed the same day) -- kept separate
-    so a swing in one is never misread as evidence about the other.
-
-    Every win-rate line also shows the breakeven win rate it needs to beat
-    (mean ``actual_price``/100 over the same settled trades) -- NO entries
-    fill at 74-79c, so breakeven is ~77%, not 50%. PnL figures here are
-    shadow trades, which are per single contract, not a EUR stake -- see
-    ``_fmt_pnl_contract``.
-    """
-    lines = ["Entry-Gate Widening Experiment (since 2026-10-11)", "-" * 50]
-    try:
-        since = PARAM_CHANGE_DATE
-        from src.config import STATIONS, station_city
-        promoted_stations = tuple(
-            s[0] for s in STATIONS if station_city(s) in EMOS_PRIMARY_PROMOTED_CITIES
-        )
-
-        for next_day_flag, label in _SAME_DAY_NEXT_DAY_CUTS:
-            lines.append(f"  {label}:")
-
-            overall = db._conn.execute(
-                "SELECT side, COUNT(*), "
-                "SUM(CASE WHEN outcome IS NOT NULL THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END), "
-                "COALESCE(SUM(pnl), 0), "
-                "AVG(CASE WHEN outcome IS NOT NULL THEN actual_price END) "
-                "FROM trades WHERE mode='shadow' AND direction='high' AND ts >= ? "
-                "AND COALESCE(is_next_day, 0) = ? "
-                "GROUP BY side",
-                (since, next_day_flag),
-            ).fetchall()
-            if not overall:
-                lines.append("    No shadow trades since the change yet.")
-                lines.append("")
-                continue
-
-            total_trades = total_settled = 0
-            total_pnl = 0.0
-            for side, n, settled, wins, losses, pnl, avg_price in overall:
-                total_trades += n
-                total_settled += settled or 0
-                total_pnl += pnl or 0
-                wr = (wins / (wins + losses)) if (wins or losses) else None
-                breakeven = (avg_price / 100.0) if avg_price is not None else None
-                pnl_display = pnl if settled else None
-                lines.append(
-                    f"    {side:<4} {n:>4} trades, {settled or 0:>4} settled, "
-                    f"win% {_fmt_pct(wr)} (breakeven {_fmt_pct(breakeven)}) "
-                    f"({wins or 0}W/{losses or 0}L), {_fmt_pnl_contract(pnl_display)}"
-                )
-            pending = total_trades - total_settled
-            lines.append(f"    TOTAL {total_trades} trades, {total_settled} settled "
-                         f"({pending} pending -- settlement lags ~1-2 days), "
-                         f"{_fmt_pnl_contract(total_pnl)}")
-
-            # The specific pocket MAX_CONFIDENCE_YES_FOR_NO=0.10 opened: NO-side
-            # entries at p_yes in (0.05, 0.10] that the old 0.05 ceiling would
-            # have rejected outright before this change. This is the one number
-            # that directly answers "is the parameter change itself paying off".
-            pocket = db._conn.execute(
-                "SELECT COUNT(*), "
-                "SUM(CASE WHEN outcome IS NOT NULL THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), "
-                "SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END), "
-                "COALESCE(SUM(pnl), 0), "
-                "AVG(CASE WHEN outcome IS NOT NULL THEN actual_price END) "
-                "FROM trades WHERE mode='shadow' AND side='NO' AND ts >= ? "
-                "AND COALESCE(is_next_day, 0) = ? "
-                "AND p_yes_raw > 0.0501 AND p_yes_raw <= 0.10",
-                (since, next_day_flag),
-            ).fetchone()
-            if pocket and pocket[0]:
-                n, settled, wins, losses, pnl, avg_price = pocket
-                wr = (wins / (wins + losses)) if (wins or losses) else None
-                breakeven = (avg_price / 100.0) if avg_price is not None else None
-                pnl_display = pnl if settled else None
-                lines.append(
-                    f"    Widened pocket (NO, p_yes 0.05-0.10): {n} trades, "
-                    f"{settled} settled, win% {_fmt_pct(wr)} "
-                    f"(breakeven {_fmt_pct(breakeven)}) ({wins}W/{losses}L), "
-                    f"{_fmt_pnl_contract(pnl_display)}"
-                )
-            else:
-                lines.append("    Widened pocket (NO, p_yes 0.05-0.10): no trades yet")
-
-            # Same-day change, different mechanism: 7 cities promoted to
-            # emos_primary. Tracked separately so this section answers both
-            # "is the gate change working" and "is the promotion working"
-            # without conflating them.
-            if promoted_stations:
-                placeholders = ",".join("?" * len(promoted_stations))
-                promo_row = db._conn.execute(
-                    "SELECT COUNT(*), "
-                    "SUM(CASE WHEN outcome IS NOT NULL THEN 1 ELSE 0 END), "
-                    "SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END), "
-                    "SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END), COALESCE(SUM(pnl),0), "
-                    "AVG(CASE WHEN outcome IS NOT NULL THEN actual_price END) "
-                    f"FROM trades WHERE mode='shadow' AND ts >= ? "
-                    f"AND COALESCE(is_next_day, 0) = ? "
-                    f"AND station IN ({placeholders})",
-                    (since, next_day_flag, *promoted_stations),
-                ).fetchone()
-                n, settled, wins, losses, pnl, avg_price = promo_row
-                wr = (wins / (wins + losses)) if (wins or losses) else None
-                breakeven = (avg_price / 100.0) if avg_price is not None else None
-                pnl_display = pnl if settled else None
-                lines.append(
-                    f"    emos_primary cities (7): {n or 0} trades, {settled or 0} settled, "
-                    f"win% {_fmt_pct(wr)} (breakeven {_fmt_pct(breakeven)}) "
-                    f"({wins or 0}W/{losses or 0}L), {_fmt_pnl_contract(pnl_display)}"
-                )
-            lines.append("")
-
-    except Exception:
-        log.exception("Param-change impact query failed")
-        lines.append("  (unavailable -- query error)")
-        lines.append("")
-    return lines
-
-
 def _build_1507_package_status(db, today: datetime) -> list[str]:
     """Standing progress tracker for #1507's pre-registered package test
     (issue #1521): progress toward the n=150 futility checkpoint and n=400
     final decision, then overall / by-side / emos_primary-promoted-vs-rest
-    / per-station breakdowns, all since ``ISSUE_1507_T0``.
+    breakdowns, all since ``ISSUE_1507_T0``. The per-station breakdown this
+    used to delegate to is gone (issue #1581: station-level ROI does not
+    persist out of sample, #1545 deep dive).
 
-    Same-day only (``COALESCE(is_next_day, 0) = 0``, ``direction='high'``)
-    -- unlike ``_build_param_change_impact``, this does not add a next-day
-    cut: #1507's own pre-registration (population) is same-day only.
+    Same-day only (``COALESCE(is_next_day, 0) = 0``, ``direction='high'``):
+    #1507's own pre-registration (population) is same-day only.
 
     This is descriptive status, not a WARN condition -- no ``_build_verdict``
-    entry, same treatment as ``_build_param_change_impact``. The
-    ``[FUTILITY CHECK DUE]`` marker is informational only; it never
-    auto-applies #1507's decision rule (that needs a bootstrap read by a
-    human, same discipline as #1452/#1453).
+    entry. It never auto-applies #1507's decision rule (that needs a
+    bootstrap read by a human, same discipline as #1452/#1453); issue #1581
+    dropped the former ``[FUTILITY CHECK DUE]`` marker for the same reason
+    it was stale at 351/150 for weeks -- this module has no signal for
+    "the PM already ran the futility check", only for "n has reached it",
+    so the marker could only ever say "due", never "done", and nothing here
+    may write that state back (this report is read-only by design). The
+    plain ``n/N`` counts below are the marker now; a human watching #1507
+    itself still decides when the check has actually been run.
 
     Every PnL figure is shown twice, explicitly labelled ``sum`` and
     ``avg`` -- this project has been burned once already by a sum being
@@ -1388,12 +874,10 @@ def _build_1507_package_status(db, today: datetime) -> list[str]:
             return lines
 
         overall_settled = overall_row[1] or 0
-        marker = (" [FUTILITY CHECK DUE]"
-                  if overall_settled >= ISSUE_1507_FUTILITY_N else "")
         lines.append(
             f"  n={overall_settled}/{ISSUE_1507_FUTILITY_N} toward the "
             f"futility check, {overall_settled}/{ISSUE_1507_FINAL_N} "
-            f"toward final{marker}"
+            f"toward final"
         )
         lines.append("")
 
@@ -1427,11 +911,6 @@ def _build_1507_package_status(db, today: datetime) -> list[str]:
             _emit("Promoted (7)", promoted_row)
             _emit("Rest", rest_row)
             lines.append("")
-
-        lines.extend(_build_station_breakdown(
-            db, today, since=ISSUE_1507_T0,
-            title="#1507 Package Test -- Per-Station Breakdown",
-        ))
 
         # Issue #1543: descriptive split of the SAME same-day population by
         # whether the market's own date (new `market_date` column, NULL for
@@ -1562,93 +1041,402 @@ def _format_1507_emit(label: str, row, indent: str = "    ") -> list[str]:
     ]
 
 
-def _build_station_breakdown(
-    db, today: datetime,
-    since: str = PARAM_CHANGE_DATE,
-    title: str = "Per-Station Breakdown",
-) -> list[str]:
-    """Per-station shadow PnL/win-rate since ``since``, alongside each
-    city's latest EMOS-vs-legacy CRPS -- so a station's trading edge and its
-    underlying forecast quality are read side by side, not as two separate
-    reports that have to be mentally merged.
+# ---------------------------------------------------------------------------
+# Real order book (H4 zone) -- issue #1581
+#
+# #1545's H4 favourite-longshot forward test has only ever been scored
+# against Gamma's displayed/mid price (`yes_ask`/`no_ask`), never a real
+# order-book ask (see #1545 PM comment 2026-12-13). #1579/#1580 started
+# capturing real top-5 book levels (`*_ask_levels`/`*_bid_levels`) and a
+# per-side `*_book_status` ('ok'/'empty'/'error') for brackets displayed in
+# [H4_ZONE_ASK_MIN_CENTS, H4_ZONE_ASK_MAX_CENTS] = [75, 99]c, bounded to one
+# batched request/poll. This section asks three questions of that new data:
+# is capture actually working, how far is the real ask from the displayed
+# price, and does the H4 Rule A edge survive pricing at the real ask.
+#
+# `favourite_rule_eval.load_snapshots` projects each row down to the 9
+# fields its own pipeline needs and drops every book field -- so this
+# section has its own streaming, file-level-date-pruned reader below,
+# mirroring that module's memory discipline (``MemoryMax=3G`` on the
+# systemd unit) rather than reusing it directly. The ROI math itself
+# (`select_first_qualifying_entries`/`build_trade_rows`/
+# `clustered_bootstrap`/`fee_fraction`) IS reused, unchanged, from
+# `favourite_rule_eval` -- this module must never re-derive or diverge from
+# the forward test's own scoring, and never writes to any of that module's
+# own outputs or tables.
+# ---------------------------------------------------------------------------
 
-    ``since``/``title`` default to the original #1451-era entry-gate-change
-    call (unchanged behaviour); ``_build_1507_package_status`` (#1521) calls
-    this a second time with ``ISSUE_1507_T0`` and its own title rather than
-    duplicating the station-breakdown logic.
+#: The fields `_load_h4_book_snapshots` keeps per row -- `favourite_rule_eval
+#: ._SNAPSHOT_FIELDS_NEEDED` plus the book fields that module's own
+#: projection drops.
+_H4_BOOK_FIELDS_NEEDED = (
+    "ticker", "station", "date", "ts", "yes_ask", "no_ask", "is_next_day",
+    "bracket_low", "bracket_high",
+    "yes_book_status", "no_book_status",
+    "yes_ask_levels", "no_ask_levels", "yes_bid_levels", "no_bid_levels",
+)
 
-    Same-day trades only (#1450) -- next-day evaluations are shadow-only
-    research that can never go live, and pooling them here would mix a
-    live-eligible station's record with a shadow-only one under the same
-    row. PnL is per single contract, not a EUR stake (``_fmt_pnl_contract``),
-    and Win% is shown alongside its breakeven (mean ``actual_price``/100
-    over the same settled trades), not against a flat 50%.
 
-    Sorted by trade count (most data first), not PnL -- this early, one
-    settled trade swinging +/-100% is not what should decide a top-10 slot.
+def _load_h4_book_snapshots(
+    since: str, until: "str | None" = None, base: "Path | None" = None,
+) -> "list[dict]":
+    """Stream ``direction='high'`` snapshot rows with ``ts`` in
+    ``[since, until)``, projected to ``_H4_BOOK_FIELDS_NEEDED``.
+
+    Mirrors ``favourite_rule_eval.load_snapshots``'s streaming, file-level
+    date-pruned read over the rotated ``logs/snapshots.*.jsonl[.gz]``
+    archive (same file-skip-by-filename-date logic, same per-row ``ts``
+    filter, same "missing ``logs/`` -> empty list" self-gating) -- see that
+    function's docstring for why decompressing/parsing every file on every
+    call would fight this report's "runs in ~seconds" constraint. The only
+    difference is the projection: book fields survive here, which is the
+    whole reason this reader exists rather than reusing ``load_snapshots``.
     """
-    since_date = since.split("T")[0]
-    lines = [f"{title} (top 10 by trade count, same-day only, "
-             f"since {since_date})", "-" * 55]
+    from src.config import SNAPSHOTS_JSONL
+    base = base if base is not None else SNAPSHOTS_JSONL
+    since_dt = _h4_parse_ts(since)
+    until_dt = _h4_parse_ts(until) if until else None
+    since_date = since_dt.date() if since_dt is not None else None
+    until_date = until_dt.date() if until_dt is not None else None
+
+    out: "list[dict]" = []
+    if not base.parent.exists():
+        log.info("[real-order-book] %s missing -- no local logs/, skipping", base.parent)
+        return out
+
+    for path in rotated_sources(base):
+        file_date = _h4_file_date(path)
+        if file_date is not None:
+            if since_date is not None and file_date < since_date:
+                continue
+            if until_date is not None and file_date > until_date:
+                continue
+        for row in _read_jsonl_file(path, is_gz=(path.suffix == ".gz")):
+            if (row.get("direction") or "high") != "high":
+                continue
+            ts = _h4_parse_ts(row.get("ts"))
+            if ts is None:
+                continue
+            if since_dt is not None and ts < since_dt:
+                continue
+            if until_dt is not None and ts >= until_dt:
+                continue
+            out.append({k: row.get(k) for k in _H4_BOOK_FIELDS_NEEDED})
+    return out
+
+
+def _rows_on_or_after(rows: "list[dict]", cutoff_dt: datetime) -> "list[dict]":
+    """Rows whose ``ts`` parses to a datetime >= *cutoff_dt*. Every row from
+    ``_load_h4_book_snapshots`` already has a parseable ``ts`` (unparseable
+    ones are dropped at load time), so this never silently drops a row for
+    a reason other than the cutoff."""
+    out = []
+    for r in rows:
+        dt = _h4_parse_ts(r.get("ts"))
+        if dt is not None and dt >= cutoff_dt:
+            out.append(r)
+    return out
+
+
+def _level_price(level) -> "float | None":
+    """Best price out of one book level. Production shape is a
+    ``{"price": float, "size": float}`` dict (see
+    ``scanner.enrich_h4_zone_book_levels``); a bare ``[price, size]``
+    sequence is handled defensively too, since nothing here controls that
+    module's on-disk format. Unparseable/missing -> ``None``, never a
+    fabricated price."""
+    if isinstance(level, dict):
+        price = level.get("price")
+    elif isinstance(level, (list, tuple)) and level:
+        price = level[0]
+    else:
+        return None
     try:
-        from src.config import STATIONS, station_city
-        station_to_city = {s[0]: station_city(s) for s in STATIONS}
+        return float(price)
+    except (TypeError, ValueError):
+        return None
 
-        rows = db._conn.execute(
-            "SELECT station, COUNT(*), "
-            "SUM(CASE WHEN outcome IS NOT NULL THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END), "
-            "COALESCE(SUM(pnl), 0), "
-            "AVG(CASE WHEN outcome IS NOT NULL THEN actual_price END) "
-            "FROM trades WHERE mode='shadow' AND direction='high' AND ts >= ? "
-            "AND COALESCE(is_next_day, 0) = 0 "
-            "GROUP BY station ORDER BY COUNT(*) DESC LIMIT 10",
-            (since,),
-        ).fetchall()
-        if not rows:
-            lines.append("  No shadow trades since the change yet.")
+
+def _best_ask_price(levels: "list | None") -> "float | None":
+    """First element of an ascending ask-levels list is the best (lowest)
+    ask (issue #1579's own convention) -- ``None`` if *levels* is
+    empty/missing."""
+    if not levels:
+        return None
+    return _level_price(levels[0])
+
+
+def _h4_zone_capture_health(rows: "list[dict]") -> dict:
+    """Per-side ``book_status`` tally for rows displayed in the H4 zone on
+    either side, and the capture-health WARN condition (issue #1581
+    requirement A.1).
+
+    WARNs when either (a) the ok-status share of in-zone row x side
+    observations is below ``H4_BOOK_CAPTURE_OK_WARN_RATIO``, or (b) there
+    is at least one in-zone row but not a single ok/empty/error status
+    anywhere -- a silent capture outage (the batched fetch never even being
+    attempted) must never still read healthy just because "empty" never
+    happened to fire.
+    """
+    counts = {side: {"ok": 0, "empty": 0, "error": 0, "missing": 0}
+              for side in ("yes", "no")}
+    n_in_zone = 0
+    for row in rows:
+        if not (_in_h4_zone(row.get("yes_ask")) or _in_h4_zone(row.get("no_ask"))):
+            continue
+        n_in_zone += 1
+        for side in ("yes", "no"):
+            status = row.get(f"{side}_book_status")
+            if status not in ("ok", "empty", "error"):
+                status = "missing"
+            counts[side][status] += 1
+
+    total_ok = counts["yes"]["ok"] + counts["no"]["ok"]
+    total_obs = n_in_zone * 2
+    ok_ratio = (total_ok / total_obs) if total_obs else None
+    any_status_at_all = any(
+        counts[s][k] for s in ("yes", "no") for k in ("ok", "empty", "error")
+    )
+    warn = n_in_zone > 0 and (
+        not any_status_at_all
+        or (ok_ratio is not None and ok_ratio < H4_BOOK_CAPTURE_OK_WARN_RATIO)
+    )
+    return {
+        "n_in_zone": n_in_zone, "counts": counts, "ok_ratio": ok_ratio,
+        "any_status_at_all": any_status_at_all, "warn": warn,
+    }
+
+
+def _h4_spread_band(ask_cents) -> "str | None":
+    for lo, hi, label in H4_SPREAD_BANDS:
+        if ask_cents is not None and lo <= ask_cents <= hi:
+            return label
+    return None
+
+
+def _h4_zone_spread_stats(rows: "list[dict]") -> dict:
+    """Best-ask-vs-displayed spread (cents) for in-zone, ``book_status='ok'``
+    sides, by band, plus the overall fillable-at-displayed-price share
+    (issue #1581 requirement A.2). ``spread_cents = best_ask*100 -
+    displayed_price`` -- positive means the real ask is WORSE (higher) than
+    displayed."""
+    by_band: "dict[str, list[float]]" = {label: [] for _, _, label in H4_SPREAD_BANDS}
+    fillable = 0
+    total = 0
+    for row in rows:
+        for side in ("yes", "no"):
+            ask_cents = row.get(f"{side}_ask")
+            if not _in_h4_zone(ask_cents):
+                continue
+            if row.get(f"{side}_book_status") != "ok":
+                continue
+            best = _best_ask_price(row.get(f"{side}_ask_levels"))
+            if best is None:
+                continue
+            spread_cents = best * 100.0 - ask_cents
+            band = _h4_spread_band(ask_cents)
+            if band:
+                by_band[band].append(spread_cents)
+            total += 1
+            if spread_cents <= 0:
+                fillable += 1
+
+    stats_by_band = {}
+    for _, _, label in H4_SPREAD_BANDS:
+        vals = sorted(by_band[label])
+        n = len(vals)
+        if not n:
+            stats_by_band[label] = None
+            continue
+        median = (vals[n // 2] if n % 2
+                  else (vals[n // 2 - 1] + vals[n // 2]) / 2.0)
+        mean = sum(vals) / n
+        p75 = vals[min(int(0.75 * n), n - 1)]
+        stats_by_band[label] = {"n": n, "median": median, "mean": mean, "p75": p75}
+
+    fillable_share = (fillable / total) if total else None
+    return {"by_band": stats_by_band, "fillable_share": fillable_share, "n": total}
+
+
+def _h4_real_ask_comparison(rows: "list[dict]", n_resamples: int = 2000) -> "dict | None":
+    """H4 Rule A ROI at the real ask vs. the displayed price, on the SAME
+    ``book_status='ok'`` subset (issue #1581 requirement A.3).
+
+    *rows* must already be restricted to the window since the first
+    snapshot carrying any book status (the caller's job -- this function
+    has no opinion on dates). Reuses
+    ``select_first_qualifying_entries``/``build_trade_rows``/
+    ``clustered_bootstrap`` from ``favourite_rule_eval`` unchanged: this
+    must score identically to the forward test itself, modulo the one
+    deliberate change (cost = real best ask, not the displayed price).
+    ``None`` when there are no Rule A entries at all in *rows*.
+    """
+    entries = _h4_select_first_qualifying_entries(rows)  # Rule A (hourly=False)
+    if not entries:
+        return None
+
+    row_by_key: "dict[tuple, dict]" = {}
+    for r in rows:
+        row_by_key[(r.get("ticker"), r.get("ts"))] = r
+
+    covered_entries: "list[dict]" = []
+    real_ask_entries: "list[dict]" = []
+    n_not_fillable = 0
+    n_known_status = 0
+    for e in entries:
+        src_row = row_by_key.get((e["ticker"], e["ts"]))
+        side = e["side"].lower()
+        status = src_row.get(f"{side}_book_status") if src_row else None
+        if status not in ("ok", "empty"):
+            continue  # error/missing -- unknown, excluded from the fillability read too
+        n_known_status += 1
+        if status == "empty":
+            n_not_fillable += 1
+            continue
+        best = _best_ask_price(src_row.get(f"{side}_ask_levels")) if src_row else None
+        if best is None:
+            n_not_fillable += 1
+            continue
+        best_cents = best * 100.0
+        if best_cents > _H4_ENTRY_HI_CENTS:  # >97c -- outside the rule's own band
+            n_not_fillable += 1
+        covered_entries.append(e)
+        real_ask_entries.append({**e, "ask_cents": best_cents})
+
+    tickers = {e["ticker"] for e in entries}
+    outcomes = _h4_load_outcomes(tickers)
+
+    displayed_rows = _h4_build_trade_rows(covered_entries, outcomes, fee_rate=_H4_DEFAULT_FEE_RATE)
+    real_rows = _h4_build_trade_rows(real_ask_entries, outcomes, fee_rate=_H4_DEFAULT_FEE_RATE)
+    boot_displayed = _h4_clustered_bootstrap(displayed_rows, n_resamples=n_resamples)
+    boot_real = _h4_clustered_bootstrap(real_rows, n_resamples=n_resamples)
+
+    return {
+        "n_entries": len(entries), "n_covered": len(covered_entries),
+        "displayed": boot_displayed, "real_ask": boot_real,
+        "n_not_fillable": n_not_fillable, "n_known_status": n_known_status,
+    }
+
+
+def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
+    """Real order book (H4 zone) -- issue #1581. See the module section
+    above for the full rationale; this is the report-section adapter.
+
+    Reads only today's (UTC) and the trailing-7-day snapshot files via
+    ``_load_h4_book_snapshots`` (file-level date pruning keeps this well
+    within the systemd unit's ``MemoryMax=3G``). Never writes anywhere, and
+    never changes ``favourite_rule_eval``'s own outputs.
+    """
+    lines = ["Real order book (H4 zone)", "-" * 27]
+    flags: dict = {"status": "OK", "details": []}
+    try:
+        since_24h_dt = today - timedelta(hours=24)
+        since_7d = (today - timedelta(days=7)).isoformat()
+
+        rows_7d = _load_h4_book_snapshots(since=since_7d)
+        if not rows_7d:
+            lines.append("  No snapshot data available (no local logs/, or none in the last 7d).")
             lines.append("")
-            return lines
+            return lines, flags
 
-        lines.append(f"  {'Station':<8}{'N':>5}{'Set':>5}{'Win%':>7}{'BE%':>7}"
-                     f"{'PnL':>15}{'EMOS CRPS':>11}{'Legacy':>9}")
-        for station, n, settled, wins, losses, pnl, avg_price in rows:
-            wr = (wins / (wins + losses)) if (wins or losses) else None
-            breakeven = (avg_price / 100.0) if avg_price is not None else None
-            # COALESCE(SUM(pnl), 0) turns "nothing settled yet" into a
-            # literal 0.0, which _fmt_pnl_contract would print as
-            # "+0.00/contract" -- that reads as "broke even", not "no data
-            # yet". Show N/A instead whenever nothing has actually settled.
-            pnl_display = pnl if settled else None
-            city = station_to_city.get(station)
-            emos_crps = legacy_crps = None
-            if city:
-                crps_row = db._conn.execute(
-                    "SELECT crps_score FROM emos_calibration "
-                    "WHERE city=? AND model_mode='emos_shadow' "
-                    "ORDER BY trained_at DESC LIMIT 1",
-                    (city,),
-                ).fetchone()
-                emos_crps = crps_row[0] if crps_row else None
-                legacy_row = db._conn.execute(
-                    "SELECT AVG(crps_score) FROM emos_crps_log "
-                    "WHERE city=? AND model_mode='legacy'",
-                    (city,),
-                ).fetchone()
-                legacy_crps = legacy_row[0] if legacy_row else None
-            emos_str = f"{emos_crps:.3f}" if emos_crps is not None else "N/A"
-            legacy_str = f"{legacy_crps:.3f}" if legacy_crps is not None else "N/A"
+        # --- A.1 capture health (24h) --------------------------------------
+        rows_24h = _rows_on_or_after(rows_7d, since_24h_dt)
+        health = _h4_zone_capture_health(rows_24h)
+        lines.append(
+            f"  Capture health (24h): {health['n_in_zone']} rows displayed in "
+            f"{H4_ZONE_ASK_MIN_CENTS}-{H4_ZONE_ASK_MAX_CENTS}c"
+        )
+        for side in ("yes", "no"):
+            c = health["counts"][side]
+            lines.append(f"    {side.upper():<4} ok={c['ok']} empty={c['empty']} "
+                         f"error={c['error']} missing={c['missing']}")
+        if health["warn"]:
+            flags["status"] = "WARN"
+            if not health["any_status_at_all"]:
+                detail = "H4-zone book capture: zero rows have a book status in the last 24h"
+            else:
+                detail = (f"H4-zone book capture: ok {health['ok_ratio'] * 100:.0f}% "
+                          f"of in-zone rows in the last 24h")
+            flags["details"].append(detail)
+            lines.append(f"  [WARN] {detail}")
+        elif health["n_in_zone"] == 0:
+            lines.append("  [OK] no in-zone rows in the last 24h (nothing to capture)")
+        else:
+            lines.append(f"  [OK] ok {health['ok_ratio'] * 100:.0f}% of in-zone rows (24h)")
+        lines.append("")
+
+        # --- A.2 spread (7d) -----------------------------------------------
+        spread = _h4_zone_spread_stats(rows_7d)
+        lines.append("  Spread (best ask vs displayed, 7d, book_status='ok'):")
+        for _, _, label in H4_SPREAD_BANDS:
+            s = spread["by_band"][label]
+            if s is None:
+                lines.append(f"    {label:<6} n=0")
+            else:
+                lines.append(
+                    f"    {label:<6} n={s['n']:<5} median={s['median']:+.1f}c "
+                    f"mean={s['mean']:+.1f}c p75={s['p75']:+.1f}c"
+                )
+        if spread["fillable_share"] is not None:
             lines.append(
-                f"  {station:<8}{n:>5}{settled:>5}{_fmt_pct(wr):>7}"
-                f"{_fmt_pct(breakeven):>7}{_fmt_pnl_contract(pnl_display):>15}"
-                f"{emos_str:>11}{legacy_str:>9}"
+                f"    Fillable at displayed price (best ask <= displayed): "
+                f"{spread['fillable_share'] * 100:.0f}% (n={spread['n']})"
             )
+        else:
+            lines.append("    Fillable at displayed price: no ok-status observations yet")
+        lines.append("")
+
+        # --- A.3 H4 Rule A at the real ask ----------------------------------
+        # Entries are selected over the FULL loaded window (rows_7d), not a
+        # window pre-truncated to "since the first book-bearing row" -- that
+        # would risk the #1572 bug (a ticker's TRUE first-qualifying poll
+        # sitting just before the truncation point, so a later poll gets
+        # mistaken for "first"). Instead, "since the first snapshot carrying
+        # book data" falls out naturally below: an entry whose true
+        # first-qualifying row predates book capture simply has no book
+        # status (`None`), and `_h4_real_ask_comparison` already treats that
+        # as "unknown" and excludes it.
+        has_any_book_status = any(
+            r.get("yes_book_status") is not None or r.get("no_book_status") is not None
+            for r in rows_7d
+        )
+        if not has_any_book_status:
+            lines.append(f"  H4 at real ask: n=0 (needs >= {ISSUE_1545_FINAL_N} for a read) "
+                         "-- no book data yet.")
+            lines.append("")
+        else:
+            cmp_result = _h4_real_ask_comparison(rows_7d)
+            if cmp_result is None or not cmp_result["n_covered"]:
+                lines.append(f"  H4 at real ask: n=0 (needs >= {ISSUE_1545_FINAL_N} for a read)")
+                lines.append("")
+            else:
+                n = cmp_result["real_ask"]["n"]
+                lines.append(f"  H4 at real ask: n={n} (needs >= {ISSUE_1545_FINAL_N} for a read)")
+                lines.append(
+                    f"    Displayed price: mean ROI {_fmt_roi_pct(cmp_result['displayed']['mean_roi'])}  "
+                    f"95% CI [{_fmt_roi_pct(cmp_result['displayed']['ci_lo'])}, "
+                    f"{_fmt_roi_pct(cmp_result['displayed']['ci_hi'])}]  "
+                    f"p5 {_fmt_roi_pct(cmp_result['displayed']['p5'])}"
+                )
+                lines.append(
+                    f"    Real ask:        mean ROI {_fmt_roi_pct(cmp_result['real_ask']['mean_roi'])}  "
+                    f"95% CI [{_fmt_roi_pct(cmp_result['real_ask']['ci_lo'])}, "
+                    f"{_fmt_roi_pct(cmp_result['real_ask']['ci_hi'])}]  "
+                    f"p5 {_fmt_roi_pct(cmp_result['real_ask']['p5'])}"
+                )
+                if cmp_result["n_known_status"]:
+                    nf, nk = cmp_result["n_not_fillable"], cmp_result["n_known_status"]
+                    lines.append(
+                        f"    Not fillable (ask >{_H4_ENTRY_HI_CENTS}c or empty book): "
+                        f"{nf}/{nk} ({nf / nk * 100:.0f}%) of entries with a known book status"
+                    )
+                lines.append("")
     except Exception:
-        log.exception("Station breakdown query failed")
+        log.exception("Real order book section failed")
         lines.append("  (unavailable -- query error)")
-    lines.append("")
-    return lines
+        lines.append("")
+        flags = {"status": "UNKNOWN", "details": []}
+    return lines, flags
 
 
 def _running_commit_sha() -> "str | None":
@@ -1734,12 +1522,20 @@ def _build_services(db, today: datetime) -> "tuple[list[str], dict]":
     """Systemd unit health (issue #944): failed / restarting units, a high
     ``NRestarts`` (itself the alarm, independent of current state), and
     ``meteoedge*`` units present on the host but absent from deploy/systemd/.
-    Degrades to ``(unavailable)`` if systemctl cannot be queried."""
+    Degrades to ``(unavailable)`` if systemctl cannot be queried.
+
+    Issue #1581: prints only units that are NOT in their expected state
+    (running for a ``.service``, active for a ``.timer``), plus one summary
+    line "N units OK" -- this used to print one line per managed unit
+    unconditionally (20 lines of "OK" most days), which is exactly the kind
+    of healthy-noise a daily email trains people to stop reading.
+    """
     lines = ["Services", "-" * 8]
     flags: dict = {"status": "OK", "details": []}
     try:
         managed = _managed_units()
         problems: list[str] = []
+        n_ok = 0
         for unit in managed:
             out = _systemctl("show", unit, "-p",
                              "ActiveState,SubState,NRestarts,LoadState")
@@ -1754,10 +1550,12 @@ def _build_services(db, today: datetime) -> "tuple[list[str], dict]":
                 n_restarts = 0
             bad = (active == "failed" or "auto-restart" in sub
                    or n_restarts > UNIT_RESTART_WARN)
-            lines.append(f"  {unit:<44} {active} ({sub})  restarts={n_restarts}"
-                         + ("  [WARN]" if bad else ""))
             if bad:
+                lines.append(f"  {unit:<44} {active} ({sub})  restarts={n_restarts}  [WARN]")
                 problems.append(f"{unit} ({n_restarts} restarts)")
+            else:
+                n_ok += 1
+        lines.append(f"  {n_ok} unit(s) OK")
         host = _systemctl("list-units", "meteoedge*", "--all", "--plain",
                           "--no-legend", "--no-pager")
         host_units = {line.split()[0] for line in host.splitlines() if line.split()}
@@ -1784,11 +1582,22 @@ def _build_services(db, today: datetime) -> "tuple[list[str], dict]":
     return lines, flags
 
 
-#: Scheduled jobs watched by the heartbeat section (issue #1422) and their
-#: expected run interval in seconds. Keyed to ``OnCalendar`` in
-#: deploy/systemd/<job>.timer; src/tests asserts the two cannot drift.
+#: Scheduled jobs watched by the heartbeat section (issue #1422, expanded to
+#: every managed timer in #1581) and their expected run interval in seconds.
+#: Keyed to ``OnCalendar``/``OnUnitActiveSec`` in deploy/systemd/<job>.timer;
+#: src/tests asserts the two cannot drift. A timer with N evenly-spaced daily
+#: ``OnCalendar`` entries gets ``24h / N`` here (``meteoedge-capture-forecasts``
+#: fires 4x/day at 06:02/12:02/18:02/21:02 UTC -- uneven, but 6h still clears
+#: its real 9h worst gap with room under ``JOB_OVERDUE_FACTOR``).
 SCHEDULED_JOB_INTERVALS_S = {
-    "meteoedge-settle": 24 * 3600,          # daily 12:00 UTC
+    "meteoedge-archive": 24 * 3600,            # daily 12:30 UTC
+    "meteoedge-capture-forecasts": 6 * 3600,   # 4x/day: 06:02/12:02/18:02/21:02 UTC
+    "meteoedge-resolve-outcomes": 24 * 3600,   # daily 13:00 UTC
+    "meteoedge-settle": 24 * 3600,             # daily 12:00 UTC
+    "meteoedge-health-report": 24 * 3600,      # daily 14:00 UTC (this report itself)
+    "meteoedge-rotate-logs": 24 * 3600,        # daily 00:05 UTC
+    "meteoedge-purge-retention": 24 * 3600,    # daily 01:00 UTC
+    "cryptoedge-resolve": 15 * 60,             # every 15 min (OnUnitActiveSec)
 }
 #: A job is overdue when its last trigger is older than this many intervals.
 JOB_OVERDUE_FACTOR = 2
@@ -1821,10 +1630,18 @@ def _show_props(*args: str) -> "dict[str, str]":
 
 
 def _build_job_heartbeat(db, today: datetime) -> "tuple[list[str], dict]":
-    """Scheduled-job heartbeat (issue #1422): per timer-driven job, last run,
-    last result, age, and an [OVERDUE]/[FAILED]/[INACTIVE] mark. A job whose
-    timer is not installed on this host is skipped, never a WARN. Degrades to
-    UNKNOWN if systemctl cannot be queried."""
+    """Scheduled-job heartbeat (issue #1422, expanded to every managed timer
+    in #1581): per timer-driven job, last run, last result, age, and an
+    [OVERDUE]/[FAILED]/[INACTIVE]/[NEVER RUN] mark. A job whose timer is not
+    installed on this host is skipped, never a WARN. Degrades to UNKNOWN if
+    systemctl cannot be queried.
+
+    Issue #1581: a timer that is ACTIVE (installed, enabled) but has never
+    fired is now a WARN, not silent -- every job in ``SCHEDULED_JOB_INTERVALS_S``
+    is a long-established production timer, so "installed, active, never
+    run" is a real anomaly (a stuck/misconfigured unit), unlike "not
+    installed on this host" above, which legitimately happens on a dev box.
+    """
     lines = ["Scheduled Jobs", "-" * 14]
     flags: dict = {"status": "OK", "details": []}
     try:
@@ -1845,6 +1662,8 @@ def _build_job_heartbeat(db, today: datetime) -> "tuple[list[str], dict]":
                 problems.append(f"{job} timer {timer.get('ActiveState', '?')}")
             if last is None:
                 when = "never run"
+                marks.append("[NEVER RUN]")
+                problems.append(f"{job} never run")
             else:
                 age_s = (today - last).total_seconds()
                 when = (f"{last:%Y-%m-%d %H:%M} UTC "
@@ -1988,12 +1807,13 @@ def _build_verdict(sections: "list[tuple[str, list[str], dict]]") -> list[str]:
 
     ``sections`` is ``[(name, lines, flags), ...]`` as assembled by
     ``build_report``. Sections that have been migrated to the flags contract
-    (currently: ``bot``, ``table_liveness``, ``emos`` -- issue #1495's
-    staleness check) are checked via their ``flags`` dict, scoped to the
-    section that produced the condition -- this is what eliminates the issue
-    #914 defect-3 bug (a WARN anywhere in the report getting attributed to an
-    unrelated section). Full flags migration for the remaining sections
-    (``trading``, ``pipeline``, ``guardrails``) is a natural fast-follow.
+    (currently: ``bot``, ``table_liveness``, ``emos``, ``real_order_book`` --
+    issue #1495's staleness check and #1581's capture-health check) are
+    checked via their ``flags`` dict, scoped to the section that produced
+    the condition -- this is what eliminates the issue #914 defect-3 bug (a
+    WARN anywhere in the report getting attributed to an unrelated section).
+    Full flags migration for the remaining sections (``trading``,
+    ``pipeline``) is a natural fast-follow.
 
     Add new conditions here by reading ``flags_by_section`` -- this is the
     extension point for #913's error-aggregation section and CRIT path.
@@ -2047,6 +1867,11 @@ def _build_verdict(sections: "list[tuple[str, list[str], dict]]") -> list[str]:
     # silently stopping altogether).
     warn_issues.extend(flags_by_section.get("emos", {}).get("details", []))
 
+    # issue #1581: the H4-zone real order-book capture silently failing (or
+    # never having attempted a fetch at all) -- a silent capture outage must
+    # never still let this report say "Healthy".
+    warn_issues.extend(flags_by_section.get("real_order_book", {}).get("details", []))
+
     # "unavailable" is the shared query-error fallback string emitted by
     # every section's own except-block -- it is intentionally checked across
     # the whole report, unlike the section-specific WARN markers above.
@@ -2087,13 +1912,11 @@ def build_report(db) -> str:
         ("table_liveness", _build_table_liveness),
         ("trading", _build_trading),
         ("pipeline", _build_pipeline),
-        ("guardrails", _build_guardrails),
         ("emos", _build_emos_progress),
         ("silent_failures", _build_silent_failures),
         ("log_errors", _build_log_errors),
-        ("param_change", _build_param_change_impact),
         ("package_1507", _build_1507_package_status),
-        ("stations", _build_station_breakdown),
+        ("real_order_book", _build_real_order_book),
         ("favourite_rule_h4", _build_favourite_rule_status),
         ("favourite_pilot_h4", _build_favourite_pilot_status),
     ]:
@@ -2107,6 +1930,16 @@ def build_report(db) -> str:
             lines, flags = result
         else:
             lines, flags = result, {}
+        if name == "favourite_rule_h4" and lines and lines[-1] == "":
+            # Issue #1581: the H4 section itself (favourite_rule_eval.section)
+            # is never changed -- its numbers stay exactly as computed, priced
+            # at the displayed/mid price. This note is appended here, by
+            # build_report, not inside that module, so "do not change
+            # favourite_rule_eval's outputs" stays literally true.
+            lines = lines[:-1] + [
+                "  (priced at displayed/mid price -- see Real order book section)",
+                "",
+            ]
         sections.append((name, lines, flags))
 
     # Collect all lines + verdict

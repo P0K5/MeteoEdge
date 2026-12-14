@@ -73,11 +73,18 @@ def test_not_installed_does_not_warn():
     assert any("not installed" in ln for ln in lines)
 
 
-def test_never_run_does_not_warn():
+def test_never_run_warns():
+    """Issue #1581: an installed, active timer that has never fired is now
+    a WARN -- every job in SCHEDULED_JOB_INTERVALS_S is a long-established
+    production timer, so "never run" is itself the anomaly, unlike "not
+    installed on this host" above (which legitimately happens on a dev
+    box and must stay quiet)."""
     fresh = _timer(last="n/a")
     lines, flags = _run(timers={"meteoedge-settle": fresh})
-    assert flags["status"] == "OK"
+    assert flags["status"] == "WARN"
     assert any("never run" in ln for ln in lines)
+    assert any("[NEVER RUN]" in ln for ln in lines)
+    assert "meteoedge-settle never run" in flags["details"]
 
 
 def test_systemctl_unavailable():
@@ -93,13 +100,23 @@ def test_verdict_hook():
 
 
 def _interval_from_timer(text: str) -> int:
+    """Mirrors SCHEDULED_JOB_INTERVALS_S's own derivation rule (issue #1581):
+    a single ``*:MM/NN`` OnCalendar -> NN minutes; one or more daily
+    ``OnCalendar`` entries -> ``24h / (number of entries)`` (assumes roughly
+    even spacing -- true for every job here, see the dict's own comment);
+    no OnCalendar at all -> ``OnUnitActiveSec=<N>min`` directly."""
     cal = re.findall(r"^OnCalendar=(.+)$", text, re.M)
-    assert len(cal) == 1, "interval table assumes a single OnCalendar"
-    m = re.fullmatch(r"\*:(\d+)/(\d+)", cal[0].strip())
-    if m:
-        return int(m.group(2)) * 60
-    assert re.fullmatch(r"\*-\*-\* \d\d:\d\d:\d\d UTC", cal[0].strip()), cal[0]
-    return 24 * 3600
+    if not cal:
+        m = re.search(r"^OnUnitActiveSec=(\d+)min$", text, re.M)
+        assert m, f"expected OnCalendar or OnUnitActiveSec in timer file: {text!r}"
+        return int(m.group(1)) * 60
+    if len(cal) == 1:
+        m = re.fullmatch(r"\*:(\d+)/(\d+)", cal[0].strip())
+        if m:
+            return int(m.group(2)) * 60
+    for c in cal:
+        assert re.fullmatch(r"\*-\*-\* \d\d:\d\d:\d\d UTC", c.strip()), c
+    return (24 * 3600) // len(cal)
 
 
 @pytest.mark.parametrize("job", JOBS)

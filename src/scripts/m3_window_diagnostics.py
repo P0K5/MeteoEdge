@@ -220,13 +220,16 @@ def ladder_stats(brackets: "list[dict]") -> dict:
     below an already-observed high. A zero higher up with live mass beneath it
     is something else entirely and is deliberately not counted here.
     """
-    # De-duplicate HERE rather than in group_ladders, because this function is
-    # the shared entry point: daily_health_report._ladder_mass builds its own
-    # groups and calls it directly. Putting the de-duplication one level up
-    # meant the diagnostic got it and the daily email did not -- the health
-    # report read 1.066 [WARN] on 2026-08-13 while the diagnostic read 1.000
-    # on the same data, hours apart. Two implementations of one concept is the
-    # failure this whole counter has now hit four times; the fix is to have one.
+    # De-duplicate HERE rather than in group_ladders. This used to be the
+    # shared entry point with daily_health_report._ladder_mass, which built
+    # its own groups and called this function directly -- putting the
+    # de-duplication one level up meant the diagnostic got it and the daily
+    # email did not, so the health report read 1.066 [WARN] on 2026-08-13
+    # while the diagnostic read 1.000 on the same data, hours apart. Two
+    # implementations of one concept is the failure this whole counter has
+    # now hit four times. _ladder_mass and the M3 Progress section it fed
+    # were removed outright in #1581 (M3/M3d closed 2026-08-28/2026-10-03),
+    # but the de-duplication stays here where it belongs.
     brackets, n_duplicates = _dedupe_brackets(brackets)
 
     usable = [b for b in brackets if b.get("p_yes_raw") is not None]

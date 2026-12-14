@@ -25,7 +25,6 @@ if str(_HERE.parents[1]) not in sys.path:
 
 from src.scripts.daily_health_report import (
     EMOS_PRIMARY_STALENESS_WARN_DAYS,  # noqa: E402
-    HIGH_RAIL_WARN_RATIO,  # noqa: E402
     ISSUE_1507_FINAL_N,  # noqa: E402
     ISSUE_1507_FUTILITY_N,  # noqa: E402
     ISSUE_1507_T0,  # noqa: E402
@@ -38,10 +37,7 @@ from src.scripts.daily_health_report import (
     _build_connectivity_watchdog,
     _build_emos_progress,
     _build_header,
-    _build_param_change_impact,
     _build_silent_failures,
-    _build_m3_progress,
-    _build_station_breakdown,
     _build_table_liveness,
     _build_trading,
     _build_verdict,
@@ -49,6 +45,7 @@ from src.scripts.daily_health_report import (
     _fmt_pnl,
     _fmt_pnl_contract,
     _fmt_pct,
+    _marginal_accrual,
     _send_email,
     build_report,
     main,
@@ -696,26 +693,24 @@ class TestBuildEmosProgressStaleness:
 
 
 # ---------------------------------------------------------------------------
-# _build_trading win-rate label (issue #914 defect 4)
+# _build_trading (issue #1581: dropped win-rate / daily-PnL)
 # ---------------------------------------------------------------------------
 
-class TestBuildTradingWinRateLabel:
-    def test_win_rate_labeled_all_time_not_24h(self):
-        """Regression test for defect 4: the win-rate query has no time
-        filter (last N settled live trades all-time), but was previously
-        labeled in a way that read as a 24h figure under the "last 24h UTC"
-        heading. Fails against the pre-fix label "Win rate (20 settled):".
-        """
+class TestBuildTradingDropsWinRateAndDailyPnl:
+    def test_win_rate_and_daily_pnl_lines_are_gone(self):
+        """Issue #1581: "Win rate (last 20 settled, all-time)" and "Daily
+        PnL: N/A" described the closed weather live book and read as
+        misleading noise -- both lines must no longer appear."""
         db = _mock_db({
             "SELECT COUNT(*), COALESCE(SUM(pnl)": (0, 0.0),
             "SELECT COUNT(*), COALESCE(SUM(shares * entry_price": (0, 0.0),
-            "SELECT pnl FROM trades": [(1.0,)] * 12 + [(-1.0,)] * 8,
             "SELECT daily_pnl FROM risk_state": (None,),
         })
         result = _build_trading(db, datetime.now(timezone.utc))
         text = "\n".join(result)
-        assert "Win rate (last 20 settled, all-time):" in text
-        assert "Win rate (20 settled):" not in text
+        assert "Win rate" not in text
+        assert "Daily PnL" not in text
+        assert "Open positions:" in text
 
 
 # ---------------------------------------------------------------------------
@@ -859,18 +854,31 @@ class TestBuildReport:
         db = _mock_db()
         result = build_report(db)
         for header in [
+            "Services",
+            "Scheduled Jobs",
             "Bot Pulse",
             "Table Liveness",
             "Trading (last 24h UTC)",
             "Data Pipeline (today UTC)",
-            "Guardrails (last 24h)",
             "EMOS Status",
-            "Entry-Gate Widening Experiment",
             "#1507 Package Test Status",
-            "Per-Station Breakdown",
+            "Real order book (H4 zone)",
+            "H4 Favourite Rule Forward Test",
             "Verdict",
         ]:
             assert header in result, f"Missing section: {header}"
+
+    def test_removed_sections_are_gone(self):
+        """Issue #1581: closed/superseded sections must not reappear."""
+        db = _mock_db()
+        result = build_report(db)
+        for header in [
+            "Guardrails (last 24h)",
+            "Entry-Gate Widening Experiment",
+            "Per-Station Breakdown",
+            "M3 Progress",
+        ]:
+            assert header not in result, f"Section should have been removed: {header}"
 
     def test_handles_empty_db_gracefully(self):
         """With no data at all, every section should produce output without crashing."""
@@ -895,14 +903,12 @@ class TestBuildReport:
             ],
             "SELECT COUNT(*), COALESCE(SUM(pnl)": (0, 0.0),
             "SELECT COUNT(*), COALESCE(SUM(shares * entry_price": (0, 0.0),
-            "SELECT pnl FROM trades": [],
             "SELECT daily_pnl FROM risk_state": (None,),
             "SELECT COUNT(*) FROM observations": (1500,),
             # Specific GEFS query must precede the generic model_forecast_log one
             "SELECT COUNT(*) FROM model_forecast_log WHERE model='gefs'": (3445,),
             "SELECT COUNT(*) FROM model_forecast_log": (330,),
             "SELECT COUNT(*) FROM settlements": (28,),
-            "SELECT COUNT(*) FROM guardrail_events": (12,),
             "SELECT COUNT(*) FROM trades WHERE close_reason": (0,),
             "SELECT COUNT(*) FROM scan_decisions WHERE poll_ts": (500,),
             "SELECT AVG(crps_score), COUNT(*) FROM emos_crps_log": (1.45, 27),
@@ -910,28 +916,10 @@ class TestBuildReport:
                 ("Chicago",), ("Atlanta",), ("Singapore",),
             ],
         })
-        # Mock get_emos_crps_count per city
-        db.get_emos_crps_count = MagicMock(return_value=5)
-        # Station-days come from bracket_evals now, not scan_decisions -- the
-        # gate's own source. 3 stations x 2 settlement dates = 6 station-days.
-        evals = []
-        for st in ("KATL", "KORD", "KDEN"):
-            for settle in ("2026-08-06", "2026-08-07"):
-                for j in range(11):
-                    evals.append({
-                        "station": st, "ts": "2026-08-07T12:00:00+00:00",
-                        "end_date": settle, "is_next_day_flag": 0,
-                        "p_yes_raw": 1 / 11,
-                        "bracket_low": -50.0 if j == 0 else 80.0 + (j - 1) * 2.0,
-                        "bracket_high": 200.0 if j == 10 else 80.0 + j * 2.0,
-                        "yes_ask": 30, "no_ask": 70,
-                    })
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=evals):
-            result = build_report(db)
+        result = build_report(db)
         assert "280/288" in result or "280" in result
         assert "1,500" in result
-        assert "Singapore" in result
+        assert "1.45" in result  # shadow CRPS from the EMOS section
 
 
 # ---------------------------------------------------------------------------
@@ -981,177 +969,6 @@ class TestSendEmail:
         assert result is False
 
 
-# ---------------------------------------------------------------------------
-# M3 Progress: Rail / artifact leading indicators (issue #969)
-# ---------------------------------------------------------------------------
-
-class TestBuildM3ProgressLeadingIndicators:
-    """Rail and interior-zero-gap indicators read `bracket_evals` and agree
-    with `post_fix_model_health` (issue #969).
-
-    Replaces the old `TestBuildM3ProgressRailMetric`, which pinned the
-    `scan_decisions`-based behaviour this issue removes: a query against the
-    FULL bracket ladder thresholded with `rail_pct < 20` / `zero_pct < 10`,
-    Pass-1's GATE-SELECTED baselines. On a full ladder -- mostly
-    far-out-of-the-money brackets that legitimately sit near a rail -- that
-    threshold can essentially never clear (an 11-bracket ladder has at most
-    one bracket that can resolve YES), so it fired `[WARN]` unconditionally.
-    """
-
-    @staticmethod
-    def _ladder_rows(n_stations, n_brackets=11, high_rail_stations=0,
-                     high_rail_p=0.99, filler_p=0.30, day=None,
-                     station_prefix="ST"):
-        """`n_stations` station-day ladders of `n_brackets` brackets each, one
-        poll snapshot. The first `high_rail_stations` ladders each get exactly
-        one bracket at `high_rail_p` (the true daily high) with the rest at
-        0.02 (comfortably a low rail, i.e. low-rail-high-by-construction); the
-        remaining stations get every bracket at `filler_p` -- no rail at all,
-        matching how a full ladder legitimately looks when the model isn't
-        overconfident.
-        """
-        day = day or M3_CLEAN_DATA_CLOCK_START
-        rows = []
-        for i in range(n_stations):
-            station = f"{station_prefix}{i}"
-            for j in range(n_brackets):
-                if i < high_rail_stations:
-                    p = high_rail_p if j == 0 else 0.02
-                else:
-                    p = filler_p
-                rows.append({
-                    "station": station,
-                    "ts": f"{day}T12:00:00+00:00",
-                    "end_date": day,
-                    "ticker": f"{station}-{j}",
-                    "bracket_low": float(j),
-                    "bracket_high": float(j + 1),
-                    "p_yes_raw": p,
-                })
-        return rows
-
-    def _text(self, rows, today=None):
-        today = today or datetime(2026, 8, 7, 14, 0, 0, tzinfo=timezone.utc)
-        db = MagicMock()
-        with patch("src.scripts.bss_market_vs_model_report.load_bracket_eval_rows",
-                   return_value=rows):
-            lines, _flags = _build_m3_progress(db, today)
-            return "\n".join(lines)
-
-    def _flags(self, rows, today=None):
-        today = today or datetime(2026, 8, 7, 14, 0, 0, tzinfo=timezone.utc)
-        db = MagicMock()
-        with patch("src.scripts.bss_market_vs_model_report.load_bracket_eval_rows",
-                   return_value=rows):
-            _lines, flags = _build_m3_progress(db, today)
-            return flags
-
-    def _rail_line(self, text):
-        return [line for line in text.splitlines() if "High rail" in line][0]
-
-    def _artifact_line(self, text):
-        return [line for line in text.splitlines() if "Interior-zero gaps" in line][0]
-
-    def test_no_high_rail_brackets_reads_healthy(self):
-        """Every ladder sits in the middle -- high rail 0% of a non-zero
-        ceiling -- must read [OK], the AC's 'low rail high, high rail near
-        zero' case (no bracket here is even at the low rail, which is a
-        stronger version of the same claim: nothing here should trip a
-        near-zero high-rail share into [WARN])."""
-        rows = self._ladder_rows(n_stations=20, high_rail_stations=0)
-        text = self._text(rows)
-        assert "[OK]" in self._rail_line(text)
-        assert "0.0%" in self._rail_line(text)
-
-    def test_high_rail_at_structural_ceiling_warns(self):
-        """Every ladder's one bracket at 0.99 -- high rail share == exactly
-        1 / ladder_size, i.e. AT the structural ceiling -- must read [WARN]."""
-        rows = self._ladder_rows(n_stations=20, high_rail_stations=20)
-        text = self._text(rows)
-        rail_line = self._rail_line(text)
-        assert "[WARN]" in rail_line
-        assert "100%" in rail_line
-
-    def test_interior_zero_gap_warns(self):
-        """One ladder with a zero bracket flanked by non-zero brackets on
-        both sides, in sorted bracket order -- the #820 failure shape -- must
-        read [WARN], even while every other ladder is clean."""
-        rows = self._ladder_rows(n_stations=20, high_rail_stations=0)
-        gap_ladder = [
-            {"station": "GAP", "ts": f"{M3_CLEAN_DATA_CLOCK_START}T12:00:00+00:00",
-             "end_date": M3_CLEAN_DATA_CLOCK_START, "ticker": f"GAP-{j}",
-             "bracket_low": float(j), "bracket_high": float(j + 1), "p_yes_raw": p}
-            for j, p in enumerate([0.1, 0.2, 0.0, 0.2, 0.1])
-        ]
-        text = self._text(rows + gap_ladder)
-        artifact_line = self._artifact_line(text)
-        assert "[WARN]" in artifact_line
-        assert "1 of" in artifact_line
-
-    def test_no_interior_zero_gaps_reads_healthy(self):
-        rows = self._ladder_rows(n_stations=20, high_rail_stations=0)
-        text = self._text(rows)
-        artifact_line = self._artifact_line(text)
-        assert "[OK]" in artifact_line
-        assert "0 of" in artifact_line
-
-    def test_row_polled_before_clock_but_settling_after_it_is_excluded(self):
-        """The clean-data clock filters on POLL time, not settlement date
-        (#941 / #969 review). A ladder polled the day before the clock
-        starts, settling ON the clock-start date, is exactly the pre-#920
-        contamination class the clock exists to exclude -- filtering on
-        `end_date` instead would let it through and read healthy."""
-        before_clock = "2026-08-05"
-        assert before_clock < M3_CLEAN_DATA_CLOCK_START
-        contaminated_high_rail = [
-            {"station": "PRECLOCK", "ts": f"{before_clock}T12:00:00+00:00",
-             "end_date": M3_CLEAN_DATA_CLOCK_START, "ticker": f"PRECLOCK-{j}",
-             "bracket_low": float(j), "bracket_high": float(j + 1),
-             "p_yes_raw": 0.99 if j == 0 else 0.02}
-            for j in range(11)
-        ]
-        text = self._text(contaminated_high_rail)
-        # Excluded entirely -> no brackets survive the clock filter.
-        assert "(no brackets in 24h -- cannot assess)" in text
-
-    def test_agrees_with_post_fix_model_health(self):
-        """Regression test (issue #969): the health report and
-        `post_fix_model_health` must read the SAME [OK]/[WARN] verdict on the
-        same fixture window, computed via the same shared functions, so they
-        cannot silently drift apart again."""
-        from src.scripts.post_fix_model_health import (
-            interior_zero_violations, rail_concentration,
-            structural_high_rail_ceiling)
-
-        for rows, expect_warn in [
-            (self._ladder_rows(n_stations=20, high_rail_stations=0), False),
-            (self._ladder_rows(n_stations=20, high_rail_stations=20), True),
-        ]:
-            text = self._text(rows)
-            report_warns = "[WARN]" in self._rail_line(text)
-
-            mapped = [{**r, "settlement_date": r["end_date"], "poll_ts": r["ts"]}
-                      for r in rows]
-            rails = rail_concentration(mapped)
-            ceiling = structural_high_rail_ceiling(mapped)
-            gate_ratio = rails["high_rail_share"] / ceiling
-            gate_warns = gate_ratio >= HIGH_RAIL_WARN_RATIO
-
-            assert report_warns == gate_warns == expect_warn, (
-                f"health report ({report_warns}) and post_fix_model_health "
-                f"({gate_warns}) disagree on the same fixture window"
-            )
-
-    def test_no_brackets_is_not_reported_as_healthy(self):
-        text = self._text([])
-        assert "Rail / artifact: (no brackets in 24h -- cannot assess)" in text
-        assert "0.0% [OK]" not in text
-
-
-# ---------------------------------------------------------------------------
-# CLI: --dry-run
-# ---------------------------------------------------------------------------
-
 class TestMainDryRun:
     def test_dry_run_prints_and_returns_zero(self, capsys):
         """--dry-run prints report to stdout, returns 0, never touches SMTP."""
@@ -1165,283 +982,17 @@ class TestMainDryRun:
         assert "Verdict" in captured.out
 
 
-class TestLadderMassIndicator:
-    """The check whose absence cost two weeks.
-
-    #917 (°F ladders at half width, sum 0.53) and #920 (truncation without
-    renormalisation, sum 0.80) both reached production and survived weeks.
-    Both were visible in one number from the day they landed.
-
-    Reads ``bracket_evals``, not ``scan_decisions`` -- see ``_ladder_mass``.
-    Three attempts on the upsert table failed structurally: it keeps only each
-    market's last write, so a ladder frozen at an old poll cannot be recovered
-    by any grouping.
-    """
-
-    @staticmethod
-    def _rows(ladders, day="2026-08-07", station_prefix="ST", open_top=True,
-              yes_ask=30, no_ask=70, settle=None):
-        """ladders: list of (total, n_brackets). One ladder per station.
-
-        Production-shaped: brackets span ``[-50, 200]``, because a ladder
-        without open-ended tails is *coverage-limited* and its deficit is
-        deliberately excused -- a fixture lacking them tests nothing. Pass
-        ``open_top=False`` for the coverage-limited case (the RCSS ladder).
-        """
-        out = []
-        for i, (total, n) in enumerate(ladders):
-            top = 200.0 if open_top else 80.0 + (n - 1) * 2.0
-            edges = [-50.0] + [80.0 + k * 2.0 for k in range(n - 1)] + [top]
-            for j in range(n):
-                out.append({
-                    "station": f"{station_prefix}{i}",
-                    "ts": f"{day}T12:00:00+00:00",
-                    "end_date": settle or day,
-                    "is_next_day_flag": 0,
-                    "p_yes_raw": total / n,
-                    "bracket_low": edges[j],
-                    "bracket_high": edges[j + 1],
-                    "yes_ask": yes_ask,
-                    "no_ask": no_ask,
-                })
-        return out
-
-    def _text(self, rows, today=None, since=None):
-        today = today or datetime(2026, 8, 7, 14, 0, 0, tzinfo=timezone.utc)
-        db = MagicMock()
-        db._conn = sqlite3.connect(":memory:")
-        db._conn.execute(
-            "CREATE TABLE scan_decisions (poll_ts TEXT, station TEXT, date TEXT, "
-            "raw_p_yes REAL, capped_p_yes REAL, yes_ask INTEGER, no_ask INTEGER)"
-        )
-        with patch("src.scripts.bss_market_vs_model_report.load_bracket_eval_rows",
-                   return_value=rows):
-            lines, _flags = _build_m3_progress(db, today)
-            return "\n".join(lines)
-
-    def test_a_conserving_ladder_reads_ok(self):
-        text = self._text(self._rows([(1.00, 11)]))
-        assert "1.000 mean, 1.000 worst (0/1 deficient) [OK]" in text
-
-    def test_the_920_signature_warns(self):
-        """0.80 -- what production showed while #920 was live."""
-        text = self._text(self._rows([(0.80, 11)]))
-        assert "[WARN]" in text and "leaking mass" in text
-
-    def test_the_917_signature_warns(self):
-        """0.53 -- °F ladders integrated at half width."""
-        text = self._text(self._rows([(0.53, 11)]))
-        assert "[WARN]" in text
-
-    def test_worst_ladder_is_reported_not_just_the_mean(self):
-        """A defect confined to one station is exactly what a mean hides."""
-        text = self._text(self._rows([(1.00, 11), (1.00, 11), (0.20, 11)]))
-        assert "0.200 worst" in text
-        assert "[WARN]" in text
-
-    def test_same_day_and_next_day_ladders_are_not_pooled(self):
-        """Pooling two distributions manufactures a mass excess that is not
-        in the data -- and #921 is an excess investigation."""
-        rows = self._rows([(1.00, 11)])
-        rows += [dict(r, is_next_day_flag=1) for r in rows]
-        text = self._text(rows)
-        assert "1.000 mean, 1.000 worst (0/2 deficient) [OK]" in text
-
-    def test_ladders_polled_before_the_clock_are_excluded(self):
-        """Pre-#920 ladders came from a different model; including them would
-        warn forever. Production had exactly this -- 08-05 ladders at 0.22-0.49
-        sitting beside clean 08-06 ones."""
-        rows = self._rows([(0.46, 11)], day="2026-08-05")
-        rows += self._rows([(1.00, 11)], day=M3_CLEAN_DATA_CLOCK_START,
-                           station_prefix="CLEAN")
-        text = self._text(rows, today=datetime(2026, 8, 6, 14, 0, 0,
-                                               tzinfo=timezone.utc))
-        assert "1.000 mean, 1.000 worst (0/1 deficient) [OK]" in text
-
-    def test_a_part_listed_ladder_is_not_scored(self):
-        """Too few brackets to mean anything -- not evidence of leaking mass."""
-        text = self._text(self._rows([(0.30, 3)]))
-        assert "cannot assess" in text
-
-    def test_no_ladders_is_not_reported_as_healthy(self):
-        """Absent evidence must not be indistinguishable from a clean ladder --
-        for the mass check OR for the rail/artifact rates below it, which used
-        to divide by `or 1` and render an empty day as a flawless '0.0% [OK]'."""
-        text = self._text([])
-        assert "Ladder mass:   (no ladders in 24h -- cannot assess)" in text
-        assert "Rail / artifact: (no brackets in 24h -- cannot assess)" in text
-        assert "0.0% [OK]" not in text
-
-    def test_a_met_bar_with_dirty_ladders_is_refused(self):
-        """The 2026-08-04 failure in one assertion: '362/300 (121%)' printed
-        against a window that was entirely contaminated. A count is only
-        meaningful once the probabilities behind it conserve mass.
-
-        Both halves now come from bracket_evals -- the gate's own source -- so
-        one set of rows supplies the count and the mass together, and they
-        cannot disagree the way scan_decisions and bracket_evals did.
-        """
-        now = datetime(2026, 8, 7, 14, 0, 0, tzinfo=timezone.utc)
-        # 30 stations x 11 settlement dates = 330 station-days, past the bar,
-        # every ladder leaking (0.80 -- what production showed under #920).
-        leaking = []
-        for d in range(11):
-            leaking += self._rows([(0.80, 11)] * 30, day="2026-08-07",
-                                  settle=f"2026-08-{6 + d:02d}")
-        text = self._text(leaking, today=now)
-        assert "/300" in text and "330/300" in text      # bar reported met
-        assert "leaking mass" in text                    # but mass is not clean
-        assert "the gate must NOT run" in text
-
-    def test_station_days_count_from_the_clock_constant(self):
-        """The clock has moved twice (#917, #920). Rows before it are not
-        merely old -- they were produced by a different model."""
-        rows = (self._rows([(1.0, 11)], day="2026-07-25", station_prefix="OLD")
-                + self._rows([(1.0, 11)], day=M3_CLEAN_DATA_CLOCK_START,
-                             station_prefix="NEW"))
-        text = self._text(rows)
-        assert "1/300" in text
-        assert M3_CLEAN_DATA_CLOCK_START in text
-
-    def test_scoreable_excludes_what_the_gate_excludes(self):
-        """The bar counts SCOREABLE station-days. A station-day whose only rows
-        are zero-artifact or rail-clipped contributes nothing to the gate, and
-        must not inflate the count (#932)."""
-        day = M3_CLEAN_DATA_CLOCK_START
-        rows = (
-            # #820 artifact: p_yes_raw == 0.0 -> excluded
-            self._rows([(0.0, 11)], day=day, station_prefix="ZERO")
-            # rail-clipped market price -> excluded
-            + self._rows([(1.0, 11)], day=day, station_prefix="RAIL",
-                         yes_ask=1, no_ask=99)
-            # scoreable
-            + self._rows([(1.0, 11)], day=day, station_prefix="GOOD")
-        )
-        text = self._text(rows)
-        assert "1/300" in text
-
-
-class TestHealthReportAgreesWithTheGate:
-    """The health report, the diagnostic and the gate must count one thing.
-
-    They have silently diverged twice. #943 moved the mass check to
-    ``bracket_evals`` and left the station-day count on ``scan_decisions``,
-    eight lines apart in the same function. Then the mass check gained no
-    coverage-limited exemption while the diagnostic did, so on 2026-08-07 the
-    email warned "probabilities are leaking mass -- station-days below are NOT
-    clean" about a ladder the diagnostic had correctly excused.
-
-    Both were invisible to every other test here, because each tool was only
-    ever tested against itself.
-    """
-
-    def _rows(self, station, settle, total=1.0, n=11, open_top=True,
-              yes_ask=30, no_ask=70, day="2026-08-07"):
-        top = 200.0 if open_top else 80.0 + (n - 1) * 2.0
-        edges = [-50.0] + [80.0 + k * 2.0 for k in range(n - 1)] + [top]
-        return [{"station": station, "ts": f"{day}T12:00:00+00:00",
-                 "end_date": settle, "is_next_day_flag": 0,
-                 "p_yes_raw": total / n,
-                 "bracket_low": edges[j], "bracket_high": edges[j + 1],
-                 "yes_ask": yes_ask, "no_ask": no_ask} for j in range(n)]
-
-    def test_station_days_match_the_gates_own_definition(self):
-        """`bss_market_vs_model_report` counts distinct (station,
-        settlement_date) over the whole window. Anything else -- notably a
-        per-poll-day count summed across days -- double-counts a settlement
-        date polled as both next-day and same-day."""
-        from src.scripts.daily_health_report import _scoreable_station_days
-        rows = []
-        for st in ("A", "B"):
-            for settle in ("2026-08-06", "2026-08-07", "2026-08-08"):
-                # same pair seen at two different poll times
-                rows += self._rows(st, settle, day="2026-08-06")
-                rows += self._rows(st, settle, day="2026-08-07")
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=rows):
-            n = _scoreable_station_days("2026-08-06")
-        gate_definition = len({(r["station"], r["end_date"]) for r in rows})
-        assert n == gate_definition == 6, (
-            "a pair polled twice must count once, not twice")
-
-    def test_the_mass_exemption_matches_the_diagnostic(self):
-        """One ladder, judged by both tools, must get the same answer."""
-        from src.scripts.daily_health_report import _ladder_mass
-        from src.scripts.m3_window_diagnostics import (
-            deficient_ladders, group_ladders)
-        # The RCSS shape: short, no open top -> excusable by both.
-        rows = (self._rows("GOOD", "2026-08-07")
-                + self._rows("RCSS", "2026-08-08", total=0.813, n=10,
-                             open_top=False))
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=rows):
-            mass = _ladder_mass("2026-08-06")
-
-        diag_excused = [lad for lad in deficient_ladders(group_ladders(rows))
-                        if lad["coverage_limited"]]
-        assert mass["n_deficient"] == 0, "health report must not flag it"
-        assert mass["n_excused"] == len(diag_excused) == 1, (
-            "both tools must excuse the same ladder")
-
-    def test_a_real_defect_is_flagged_by_BOTH(self):
-        """The other side of the boundary -- agreement must not mean silence."""
-        from src.scripts.daily_health_report import _ladder_mass
-        from src.scripts.m3_window_diagnostics import (
-            deficient_ladders, group_ladders)
-        # #920 shape: open at both ends, still short.
-        rows = self._rows("KORD", "2026-08-07", total=0.80)
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=rows):
-            mass = _ladder_mass("2026-08-06")
-        diag_bad = [lad for lad in deficient_ladders(group_ladders(rows))
-                    if not lad["coverage_limited"]]
-        assert mass["n_deficient"] == len(diag_bad) == 1
-        assert mass["n_excused"] == 0
-
-    def test_accrual_is_marginal_not_average(self):
-        """The opening day opens TWO settlement dates -- it polls same-day and
-        next-day together -- so ``total / elapsed`` is inflated by it forever
-        and only decays toward the truth.
-
-        Measured in production: 08-06 contributed 56 station-days, 08-07 and
-        08-08 contributed 28 each. The report read ~42/day then ~38/day while
-        the real increment was 28 both times, understating the wait to 300 by
-        three days. Erring early is the bad direction -- it invites running the
-        gate before it can decide anything.
-
-        This fixture reproduces that shape: two poll days covering three
-        settlement dates. Average = 84/2 = 42. Marginal = 28.
-        """
-        rows = []
-        for st in range(28):
-            # poll day 1 prices today and tomorrow; poll day 2 the same
-            rows += self._rows(f"ST{st}", "2026-08-06", day="2026-08-06")
-            rows += self._rows(f"ST{st}", "2026-08-07", day="2026-08-06")
-            rows += self._rows(f"ST{st}", "2026-08-07", day="2026-08-07")
-            rows += self._rows(f"ST{st}", "2026-08-08", day="2026-08-07")
-        today = datetime(2026, 8, 7, 14, 0, 0, tzinfo=timezone.utc)
-        db = MagicMock()
-        db._conn = sqlite3.connect(":memory:")
-        db._conn.execute(
-            "CREATE TABLE scan_decisions (poll_ts TEXT, station TEXT, "
-            "date TEXT, raw_p_yes REAL, capped_p_yes REAL, yes_ask INTEGER, "
-            "no_ask INTEGER)")
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=rows):
-            lines, _flags = _build_m3_progress(db, today)
-            text = "\n".join(lines)
-        assert "84/300" in text
-        assert "~28/day" in text, f"averaged instead of marginal: {text!r}"
-        assert "~42/day" not in text
-        # (300-84)/28 = 7.7 -> 8 whole days. Rounding DOWN would promise the
-        # bar a day before it is met, which is the same optimism in miniature.
-        assert "+ 8d" in text, text
+class TestMarginalAccrualWidestSettlementDate:
+    """``_marginal_accrual`` itself stays (issue #1581: it is still used by
+    ``m3_window_diagnostics.py`` and has its own thorough coverage there,
+    ``TestAccrualUsesSettledDatesOnly``) -- this single case (no explicit
+    ``today``, so it defaults to "now") is kept here too since it predates
+    that module's suite and this module still owns the function."""
 
     def test_marginal_rate_is_the_widest_settlement_date(self):
         """A fully-covered settlement date holds one station-day per
         contributing station, so it IS the daily increment -- and a partially
         collected newest date cannot drag it down."""
-        from src.scripts.daily_health_report import _marginal_accrual
         pairs = {(f"ST{i}", "2026-08-06") for i in range(28)}
         pairs |= {(f"ST{i}", "2026-08-07") for i in range(28)}
         pairs |= {("ST0", "2026-08-08")}          # today, barely started
@@ -1511,68 +1062,6 @@ class TestDedupBeforeExclude:
                 self._row("2026-08-07T15:00:00+00:00", 0.25,
                           settle="2026-08-08")]
         assert self._count(rows) == 2
-
-    def test_the_count_is_labelled_as_a_pre_resolution_upper_bound(self):
-        """The gate scores only RESOLVED station-days -- 81 against 111 on
-        2026-08-10. An unqualified number here reads as progress it isn't."""
-        rows = [self._row("2026-08-07T15:00:00+00:00", 0.25)]
-        today = datetime(2026, 8, 7, 14, 0, 0, tzinfo=timezone.utc)
-        db = MagicMock()
-        db._conn = sqlite3.connect(":memory:")
-        db._conn.execute(
-            "CREATE TABLE scan_decisions (poll_ts TEXT, station TEXT, "
-            "date TEXT, raw_p_yes REAL, capped_p_yes REAL, yes_ask INTEGER, "
-            "no_ask INTEGER)")
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=rows):
-            lines, _flags = _build_m3_progress(db, today)
-            text = "\n".join(lines)
-        assert "upper bound" in text
-        assert "resolved" in text
-
-    @staticmethod
-    def _ladder_rows(total=1.0, n=11, station="KATL", settle="2026-08-13"):
-        """One production-shaped ladder: open-ended tails, distinct tickers."""
-        top = 200.0
-        edges = [-50.0] + [80.0 + k * 2.0 for k in range(n - 1)] + [top]
-        return [{"station": station, "ts": f"{settle}T12:00:00+00:00",
-                 "end_date": settle, "is_next_day_flag": 0,
-                 "p_yes_raw": total / n, "ticker": f"0x{j}",
-                 "bracket_low": edges[j], "bracket_high": edges[j + 1],
-                 "yes_ask": 30, "no_ask": 70} for j in range(n)]
-
-    def test_the_health_report_mass_check_also_de_duplicates(self):
-        """The gap that let 2026-08-13 read 1.066 [WARN] on data the
-        diagnostic read as 1.000, hours apart.
-
-        `_ladder_mass` builds its own groups and calls `ladder_stats`
-        directly, so a de-duplication placed in `group_ladders` reached the
-        diagnostic and not the daily email. It belongs in `ladder_stats` --
-        the shared entry point -- and this pins it there.
-        """
-        from src.scripts.daily_health_report import _ladder_mass
-        clean = self._ladder_rows()
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=clean):
-            base = _ladder_mass("2026-08-06")
-        # the 2026-08-11 / 2026-08-13 shape: the snapshot written twice
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=clean + list(clean)):
-            dup = _ladder_mass("2026-08-06")
-        assert abs(dup["mean"] - base["mean"]) < 1e-9, (
-            f"duplicates inflated the health report: {base['mean']} -> "
-            f"{dup['mean']}")
-        assert dup["n_deficient"] == 0
-
-    def test_a_real_excess_still_reaches_the_health_report(self):
-        """De-duplication must not let the daily email miss a genuine
-        #921-class excess."""
-        from src.scripts.daily_health_report import _ladder_mass
-        rows = self._ladder_rows(total=1.6, station="KORD")
-        with patch("src.scripts.bss_market_vs_model_report."
-                   "load_bracket_eval_rows", return_value=rows):
-            mass = _ladder_mass("2026-08-06")
-        assert mass["mean"] > 1.05
 
 
 class TestScoreablePairsExclusionParity:
@@ -1763,15 +1252,12 @@ class TestSilentFailuresSection:
 
 
 # ---------------------------------------------------------------------------
-# _build_param_change_impact / _build_station_breakdown -- same-day vs
-# next-day split (issue #1450).
-#
-# Next-day evaluations (is_next_day=1) are shadow-only research that can
-# never go live. Since 2026-10-11 they have moved opposite the live-eligible
-# same-day book, so pooling them makes a clearly profitable same-day book
-# read as a breakeven wash. These tests use a real sqlite3 connection
-# (rather than the SQL-prefix mock) because the split is driven by a bound
-# parameter, not by distinct query text.
+# _shadow_trades_db -- shared fixture for the #1507/#1543 tests below
+# (and formerly for _build_param_change_impact / _build_station_breakdown,
+# issue #1450, both removed in #1581: superseded by #1507, and station-level
+# ROI does not persist out of sample). Uses a real sqlite3 connection
+# (rather than the SQL-prefix mock) because these sections' splits are
+# driven by a bound parameter, not by distinct query text.
 # ---------------------------------------------------------------------------
 
 def _shadow_trades_db(rows):
@@ -1818,146 +1304,6 @@ def _shadow_trades_db(rows):
     return db
 
 
-class TestBuildParamChangeImpactSameDayNextDaySplit:
-    def test_same_day_block_precedes_next_day_block(self):
-        db = _shadow_trades_db([
-            {"is_next_day": 0},
-            {"is_next_day": 1},
-        ])
-        text = "\n".join(_build_param_change_impact(db, datetime.now(timezone.utc)))
-        assert "Same-day (live-eligible):" in text
-        assert "Next-day (research, shadow-only):" in text
-        assert text.index("Same-day (live-eligible):") < text.index(
-            "Next-day (research, shadow-only):"
-        )
-
-    def test_same_day_and_next_day_totals_are_not_pooled(self):
-        """Same-day wins (+0.24 each) must not be summed together with the
-        next-day loss (-0.76) into one TOTAL line -- that is exactly the
-        ~breakeven-looking wash #1450 is about."""
-        db = _shadow_trades_db([
-            {"is_next_day": 0, "pnl": 0.24, "outcome": "win"},
-            {"is_next_day": 0, "pnl": 0.24, "outcome": "win"},
-            {"is_next_day": 1, "pnl": -0.76, "outcome": "loss"},
-        ])
-        lines = _build_param_change_impact(db, datetime.now(timezone.utc))
-        text = "\n".join(lines)
-        same_day_block = text.split("Same-day (live-eligible):")[1].split(
-            "Next-day (research, shadow-only):"
-        )[0]
-        next_day_block = text.split("Next-day (research, shadow-only):")[1]
-
-        assert "TOTAL 2 trades, 2 settled" in same_day_block
-        assert "+0.48/contract" in same_day_block
-        assert "TOTAL 1 trades, 1 settled" in next_day_block
-        assert "-0.76/contract" in next_day_block
-        # Never shown as a single pooled EUR-style figure.
-        assert "EUR" not in text
-
-    def test_win_rate_line_shows_breakeven_from_mean_actual_price(self):
-        """NO fills at 74-79c, so breakeven is ~77%, not a flat 50% (#1450)."""
-        db = _shadow_trades_db([
-            {"is_next_day": 0, "actual_price": 70, "outcome": "win", "pnl": 0.30},
-            {"is_next_day": 0, "actual_price": 80, "outcome": "loss", "pnl": -0.80},
-        ])
-        text = "\n".join(_build_param_change_impact(db, datetime.now(timezone.utc)))
-        assert "breakeven 75.0%" in text
-
-    def test_pending_trades_excluded_from_breakeven_average(self):
-        """Breakeven is computed over *settled* trades only -- an open
-        position's actual_price must not skew it."""
-        db = _shadow_trades_db([
-            {"is_next_day": 0, "actual_price": 76, "outcome": "win", "pnl": 0.24},
-            {"is_next_day": 0, "actual_price": 10, "outcome": None, "pnl": None},
-        ])
-        text = "\n".join(_build_param_change_impact(db, datetime.now(timezone.utc)))
-        assert "breakeven 76.0%" in text
-
-    def test_widened_pocket_split_by_same_day_next_day(self):
-        db = _shadow_trades_db([
-            {"is_next_day": 0, "p_yes_raw": 0.07, "outcome": "win", "pnl": 0.24},
-            {"is_next_day": 1, "p_yes_raw": 0.07, "outcome": "loss", "pnl": -0.76},
-        ])
-        lines = _build_param_change_impact(db, datetime.now(timezone.utc))
-        text = "\n".join(lines)
-        same_day_block = text.split("Same-day (live-eligible):")[1].split(
-            "Next-day (research, shadow-only):"
-        )[0]
-        next_day_block = text.split("Next-day (research, shadow-only):")[1]
-        assert "Widened pocket (NO, p_yes 0.05-0.10): 1 trades" in same_day_block
-        assert "Widened pocket (NO, p_yes 0.05-0.10): 1 trades" in next_day_block
-        assert "+0.24/contract" in same_day_block
-        assert "-0.76/contract" in next_day_block
-
-    def test_emos_primary_cities_split_by_same_day_next_day(self):
-        """KMIA (Miami) is one of the 7 emos_primary-promoted cities."""
-        db = _shadow_trades_db([
-            {"is_next_day": 0, "station": "KMIA", "outcome": "win", "pnl": 0.24},
-            {"is_next_day": 1, "station": "KMIA", "outcome": "loss", "pnl": -0.76},
-        ])
-        lines = _build_param_change_impact(db, datetime.now(timezone.utc))
-        text = "\n".join(lines)
-        same_day_block = text.split("Same-day (live-eligible):")[1].split(
-            "Next-day (research, shadow-only):"
-        )[0]
-        next_day_block = text.split("Next-day (research, shadow-only):")[1]
-        assert "emos_primary cities (7): 1 trades, 1 settled" in same_day_block
-        assert "+0.24/contract" in same_day_block
-        assert "emos_primary cities (7): 1 trades, 1 settled" in next_day_block
-        assert "-0.76/contract" in next_day_block
-
-    def test_no_trades_in_one_split_does_not_block_the_other(self):
-        db = _shadow_trades_db([{"is_next_day": 0}])
-        text = "\n".join(_build_param_change_impact(db, datetime.now(timezone.utc)))
-        same_day_block = text.split("Same-day (live-eligible):")[1].split(
-            "Next-day (research, shadow-only):"
-        )[0]
-        next_day_block = text.split("Next-day (research, shadow-only):")[1]
-        assert "No shadow trades since the change yet." in next_day_block
-        assert "No shadow trades since the change yet." not in same_day_block
-
-    def test_query_error_falls_back_to_unavailable(self):
-        db = MagicMock()
-        db._conn.execute.side_effect = RuntimeError("boom")
-        text = "\n".join(_build_param_change_impact(db, datetime.now(timezone.utc)))
-        assert "(unavailable -- query error)" in text
-
-
-class TestBuildStationBreakdownSameDayOnly:
-    def test_header_says_same_day_only(self):
-        db = _shadow_trades_db([{"is_next_day": 0}])
-        text = "\n".join(_build_station_breakdown(db, datetime.now(timezone.utc)))
-        assert "same-day only" in text
-
-    def test_next_day_trades_excluded_from_station_counts_and_pnl(self):
-        db = _shadow_trades_db([
-            {"station": "KORD", "is_next_day": 0, "outcome": "win", "pnl": 0.24},
-            {"station": "KORD", "is_next_day": 1, "outcome": "loss", "pnl": -0.76},
-        ])
-        text = "\n".join(_build_station_breakdown(db, datetime.now(timezone.utc)))
-        lines = [ln for ln in text.splitlines() if ln.strip().startswith("KORD")]
-        assert len(lines) == 1
-        assert "+0.24/contract" in lines[0]
-        assert "-0.76/contract" not in lines[0]
-
-    def test_pnl_labeled_per_contract_not_eur(self):
-        db = _shadow_trades_db([
-            {"station": "KORD", "is_next_day": 0, "outcome": "win", "pnl": 0.24},
-        ])
-        text = "\n".join(_build_station_breakdown(db, datetime.now(timezone.utc)))
-        assert "/contract" in text
-        assert "EUR" not in text
-
-    def test_breakeven_column_present(self):
-        db = _shadow_trades_db([
-            {"station": "KORD", "is_next_day": 0, "actual_price": 76,
-             "outcome": "win", "pnl": 0.24},
-        ])
-        text = "\n".join(_build_station_breakdown(db, datetime.now(timezone.utc)))
-        assert "BE%" in text
-        assert "76.0%" in text
-
-
 # ---------------------------------------------------------------------------
 # #1507 package-test tracking section (issue #1521)
 # ---------------------------------------------------------------------------
@@ -1965,8 +1311,8 @@ class TestBuildStationBreakdownSameDayOnly:
 #: A ts safely after ISSUE_1507_T0 ("2026-11-10T21:30:41+00:00") -- rows
 #: using this count toward the #1507 population.
 _AFTER_T0 = "2026-11-11T00:00:00+00:00"
-#: A ts before ISSUE_1507_T0 -- rows using this must NOT count, even though
-#: they would count for the (unrelated) #1451-era PARAM_CHANGE_DATE cuts.
+#: A ts before ISSUE_1507_T0 -- rows using this must NOT count toward the
+#: #1507 population.
 _BEFORE_T0 = "2026-11-01T00:00:00+00:00"
 
 
@@ -1995,16 +1341,20 @@ class TestBuild1507PackageStatus:
         assert "n=2/150 toward the futility check, 2/400 toward final" in text
         assert "[FUTILITY CHECK DUE]" not in text
 
-    def test_n_at_futility_checkpoint_shows_marker(self):
+    def test_n_past_futility_checkpoint_shows_no_stale_marker(self):
+        """Issue #1581: the former "[FUTILITY CHECK DUE]" marker is dropped
+        outright, not fixed -- it kept showing at 351/150 for weeks, and
+        this module has no signal for "the check was already run" (that
+        needs a human to actually run the bootstrap read on #1507)."""
         rows = [
             {"ts": _AFTER_T0, "is_next_day": 0, "outcome": "win", "pnl": 0.24}
-            for _ in range(ISSUE_1507_FUTILITY_N)
+            for _ in range(ISSUE_1507_FUTILITY_N + 5)
         ]
         text = "\n".join(_build_1507_package_status(_shadow_trades_db(rows),
                                                       datetime.now(timezone.utc)))
-        assert (f"n={ISSUE_1507_FUTILITY_N}/{ISSUE_1507_FUTILITY_N} toward "
+        assert (f"n={ISSUE_1507_FUTILITY_N + 5}/{ISSUE_1507_FUTILITY_N} toward "
                 "the futility check") in text
-        assert "[FUTILITY CHECK DUE]" in text
+        assert "[FUTILITY CHECK DUE]" not in text
 
     def test_next_day_trades_excluded(self):
         """#1507's population is same-day only -- a next-day row must not
@@ -2072,16 +1422,16 @@ class TestBuild1507PackageStatus:
         assert "Rest: 2 trades, 2 settled" in promo_block
         assert "sum -0.74/contract" in promo_block
 
-    def test_per_station_breakdown_since_t0_included(self):
+    def test_per_station_breakdown_is_gone(self):
+        """Issue #1581: station-level ROI does not persist out of sample
+        (#1545 deep dive) -- the per-station breakdown this section used to
+        delegate to is removed, not just unregistered."""
         db = _shadow_trades_db([
             {"ts": _AFTER_T0, "station": "KORD", "is_next_day": 0,
              "outcome": "win", "pnl": 0.24},
         ])
         text = "\n".join(_build_1507_package_status(db, datetime.now(timezone.utc)))
-        assert ("#1507 Package Test -- Per-Station Breakdown (top 10 by "
-                "trade count, same-day only, since 2026-11-10)") in text
-        station_lines = [ln for ln in text.splitlines() if ln.strip().startswith("KORD")]
-        assert station_lines, "expected KORD row in the #1507 per-station breakdown"
+        assert "Per-Station Breakdown" not in text
 
     def test_query_error_falls_back_to_unavailable(self):
         db = MagicMock()
@@ -2089,12 +1439,12 @@ class TestBuild1507PackageStatus:
         text = "\n".join(_build_1507_package_status(db, datetime.now(timezone.utc)))
         assert "(unavailable -- query error)" in text
 
-    def test_registered_right_after_param_change_in_build_report(self):
+    def test_registered_right_after_log_errors_in_build_report(self):
         db = _mock_db()
         result = build_report(db)
-        assert result.index("Entry-Gate Widening Experiment") < \
-            result.index("#1507 Package Test Status") < \
-            result.index("Per-Station Breakdown")
+        assert result.index("#1507 Package Test Status") < \
+            result.index("Real order book (H4 zone)") < \
+            result.index("H4 Favourite Rule Forward Test")
 
 
 # ---------------------------------------------------------------------------
