@@ -633,14 +633,31 @@ module's own projection drops) and reports:
 2. **Spread (7d):** for in-zone, `book_status='ok'` sides, `(best ask x 100 -
    displayed price)` in cents -- median/mean/p75 by band (75-84/85-89/90-97/
    98-99) -- plus the share fillable at the displayed price.
-3. **H4 Rule A at the real ask:** the forward test's own Rule A
-   first-qualifying entries, recomputed with cost = best real ask (same fee
-   as the evaluator) for entries whose chosen side has `book_status='ok'`,
-   reusing `favourite_rule_eval`'s `select_first_qualifying_entries`/
-   `build_trade_rows`/`clustered_bootstrap`/`fee_fraction` unchanged. Prints
-   mean ROI / 95% CI / p5 at the real ask next to the same stats at the
-   displayed price on the same subset, plus the share not fillable under
-   the rule (best ask > 97c, or an empty book).
+3. **H4-R / H5 (pre-registered #1545, since 2026-12-14T19:09Z) -- issue
+   #1584, replacing #1582's "H4 at real ask" sub-block above:** #1545's
+   "Amendment 2026-12-14T19:09:07Z" registered two rules on the same
+   Rule-A trigger (first-qualifying poll, displayed ask in 80-97c):
+   **H4-R** prices it as a TAKER at the real best ask (excluding, as "not
+   fillable", any trigger whose chosen side's book isn't `'ok'` or whose
+   real ask is above 97c), reported for the primary 80-97c band and the
+   secondary 90-97c (H4-D) band; **H5** prices it as a MAKER resting a bid
+   at the displayed price (immediate fill if the real ask already clears
+   it, otherwise filled at that price on the first later poll whose real
+   ask goes STRICTLY below it, before settlement or the ticker's last
+   poll, else unfilled -- no fee). Both reuse `favourite_rule_eval`'s
+   `select_first_qualifying_entries`/`load_outcomes`/`clustered_bootstrap`/
+   `fee_fraction` unchanged, via its own `evaluate_h4r_h5` (which owns its
+   own full-population loader since T0_R -- a separate, longer window than
+   this section's own trailing 7 days used by A.1/A.2 above). For each of
+   H4-R (both bands) and H5 the section prints n resolved toward the
+   1,000/2,000-market checkpoints, mean ROI / 95% CI / p5, and the
+   `collecting` / `first read (descriptive)` / `ELIGIBLE` / `DROP` /
+   `CONTINUE` status string (`favourite_rule_eval.h4r_h5_verdict`); H5 adds
+   its fill rate and win-rate-filled-vs-unfilled (adverse selection) lines.
+   The report's own bootstrap (2,000 resamples) is DISPLAY ONLY and labeled
+   as such -- a human decision read must use the evaluator's own
+   10,000-resample, seed-1545 run. `REAL_ASK_FIRST_READ_N` (the #1582
+   sub-block's own threshold) is removed; nothing else used it.
 Never writes anywhere, and never changes `favourite_rule_eval`'s own
 outputs. Check with `python -m src.scripts.daily_health_report --dry-run`.
 

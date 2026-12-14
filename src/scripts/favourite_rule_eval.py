@@ -8,7 +8,12 @@ exactly -- amend this module only in step with an "Amended <date> (PM)" line
 on the issue itself. "Amended 2026-11-27 (PM)" corrected the issue's own
 backtest table (an earlier sample-builder had checked the rule only once per
 UTC hour, not at every poll) and declared a secondary rule, H4-C -- see
-"Entry rules A and C" below.
+"Entry rules A and C" below. "Amendment 2026-12-14T19:09:07Z: H4-R and H5"
+(issue #1584) registered two further, independent rules on the SAME Rule-A
+trigger, priced at the real order book instead of the displayed price --
+see the "H4-R / H5" section near the end of this module for their own
+constants/functions, added additively (nothing above this docstring's own
+A/C rules changed).
 
 **Entry rules A and C.** Universe for both: every ``direction='high'``
 bracket in ``logs/snapshots.*.jsonl[.gz]`` (same-day and next-day markets
@@ -766,6 +771,431 @@ def section(db, today) -> "tuple[list[str], dict]":
         lines.append("  (unavailable -- query error)")
     lines.append("")
     return lines, {}
+
+
+# ---------------------------------------------------------------------------
+# H4-R / H5 -- issue #1584, #1545's "Amendment 2026-12-14T19:09:07Z: H4-R and
+# H5" (registered before any outcome under either rule was examined).
+#
+# Both rules below score the SAME trigger -- Rule A's first-qualifying poll
+# (``select_first_qualifying_entries``, reused unchanged) -- but price it
+# differently: H4-R as a taker paying the real best ask (replacing #1545's
+# own displayed-price scoring of H4 for markets at/after T0_R), H5 as a
+# maker resting a bid at the displayed price. Additive only: nothing above
+# this line changes, and this section never touches ``evaluate()``'s own
+# population, checkpoints or outputs -- those remain H4/#1545's original
+# since-2026-11-24 forward test.
+#
+# This module keeps its own loader (``load_h4r_h5_snapshots``) rather than
+# reusing ``load_snapshots`` (drops every book field) or
+# ``daily_health_report._load_h4_book_snapshots`` (a trailing-7-day reader --
+# too short a window once this population needs its full multi-week history
+# to reach the 1,000/2,000-market checkpoints). Its level-price parsing
+# mirrors ``daily_health_report._level_price``/``_best_ask_price`` (same
+# production shape: an ascending ``[{"price": float, "size": float}, ...]``
+# list) rather than importing them -- ``daily_health_report.py`` already
+# imports this module, so the reverse import would be circular.
+# ---------------------------------------------------------------------------
+
+#: T0 for the H4-R/H5 amendment -- the instant it was registered, before any
+#: outcome under either rule was examined. Both rules' evaluation population
+#: is "first-qualifying poll >= T0_R", exactly like H4/#1545's own T0 design
+#: (see ``load_snapshots``'s docstring: loading only from ``since`` IS the
+#: population cutoff, since a market's whole polling window is at most a
+#: day or two).
+T0_R = "2026-12-14T19:09:07+00:00"
+
+#: Pre-registered checkpoints (#1545 amendment): a descriptive-only first
+#: read at 400, a formal ELIGIBLE/DROP/CONTINUE checkpoint at 1,000, and a
+#: final ELIGIBLE/DROP (no further continuing) at 2,000 -- "n" at every
+#: stage is resolved TRADED (H4-R) / FILLED (H5) markets, never raw entries.
+H4R_H5_FIRST_READ_N = 400
+H4R_H5_CHECKPOINT_N = 1000
+H4R_H5_FINAL_N = 2000
+
+#: Fields ``load_h4r_h5_snapshots`` keeps per row (issue #1584's own list):
+#: ts/ticker/station/settlement-date, the displayed yes_ask/no_ask, each
+#: side's book status, and minutes_to_settlement (H5's resting-fill expiry
+#: rule needs it). Each side's ``*_ask_levels`` list is collapsed to a
+#: single best-ask-price float at load time (``yes_best_ask``/
+#: ``no_best_ask``, dollars) rather than retained whole -- keeps this well
+#: inside the systemd unit's ``MemoryMax=3G`` as the population accumulates
+#: toward the 2,000-market final checkpoint.
+_H4R_H5_FIELDS_NEEDED = (
+    "ticker", "station", "date", "ts", "yes_ask", "no_ask",
+    "yes_book_status", "no_book_status", "minutes_to_settlement",
+)
+
+
+def _h4r_h5_best_ask_price(levels: "list | None") -> "float | None":
+    """Best (lowest) ask price in dollars from an ascending ``*_ask_levels``
+    list (issue #1579's own convention -- the first element is the best).
+    Mirrors ``daily_health_report._level_price``/``_best_ask_price``'s
+    defensive shape handling (a ``{"price": ..., "size": ...}`` dict, or a
+    bare ``[price, size]`` sequence) without importing it (see module note
+    above). ``None`` when *levels* is empty/missing or the price is
+    unparseable -- never a fabricated price.
+    """
+    if not levels:
+        return None
+    first = levels[0]
+    if isinstance(first, dict):
+        price = first.get("price")
+    elif isinstance(first, (list, tuple)) and first:
+        price = first[0]
+    else:
+        return None
+    try:
+        return float(price)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_h4r_h5_snapshots(
+    since: str = T0_R, until: "str | None" = None, base: Path = SNAPSHOTS_JSONL,
+) -> "list[dict]":
+    """Stream ``direction='high'`` snapshot rows with ``ts`` in
+    ``[since, until)``, projected to ``_H4R_H5_FIELDS_NEEDED`` plus each
+    side's best real ask price (dollars).
+
+    Same file-level date-pruned read as ``load_snapshots`` (see that
+    function's docstring for why decompressing/parsing every rotated file on
+    every call would fight this report's "runs in ~seconds" constraint) --
+    duplicated rather than shared because the two loaders keep different
+    fields and must each stay a simple, auditable projection of the raw
+    snapshot row.
+    """
+    since_dt = _parse_ts(since)
+    until_dt = _parse_ts(until) if until else None
+    since_date = since_dt.date() if since_dt is not None else None
+    until_date = until_dt.date() if until_dt is not None else None
+
+    out: "list[dict]" = []
+    if not base.parent.exists():
+        log.info("[favourite_rule_eval] %s missing -- no local logs/, skipping", base.parent)
+        return out
+
+    for path in rotated_sources(base):
+        file_date = _file_date(path)
+        if file_date is not None:
+            if since_date is not None and file_date < since_date:
+                continue
+            if until_date is not None and file_date > until_date:
+                continue
+        for row in _read_jsonl_file(path, is_gz=(path.suffix == ".gz")):
+            if (row.get("direction") or "high") != "high":
+                continue
+            ts = _parse_ts(row.get("ts"))
+            if ts is None:
+                continue
+            if since_dt is not None and ts < since_dt:
+                continue
+            if until_dt is not None and ts >= until_dt:
+                continue
+            projected = {k: row.get(k) for k in _H4R_H5_FIELDS_NEEDED}
+            projected["yes_best_ask"] = _h4r_h5_best_ask_price(row.get("yes_ask_levels"))
+            projected["no_best_ask"] = _h4r_h5_best_ask_price(row.get("no_ask_levels"))
+            out.append(projected)
+    return out
+
+
+def _h4r_h5_fillable_ask_cents(row: "dict | None", side: str) -> "float | None":
+    """Best ask in CENTS for *side* ('yes'/'no') on *row* -- ``None`` unless
+    that side's book status is exactly ``'ok'`` AND it has a usable best-ask
+    price. Callers must treat ``None`` as "can't price this", never a
+    fabricated fill or a silently-assumed displayed price.
+    """
+    if row is None or row.get(f"{side}_book_status") != "ok":
+        return None
+    price = row.get(f"{side}_best_ask")
+    return price * 100.0 if price is not None else None
+
+
+def score_h4r_entries(
+    entries: "list[dict]",
+    row_by_key: "dict[tuple, dict]",
+    outcomes: "dict[str, bool]",
+    fee_rate: float = DEFAULT_FEE_RATE,
+) -> "tuple[list[dict], int]":
+    """H4-R: price each Rule-A trigger *entry* as a TAKER at the real best
+    ask (issue #1545's "Amendment 2026-12-14T19:09:07Z").
+
+    An entry is excluded -- and counted in the returned not-fillable count
+    -- when its trigger row's book status isn't ``'ok'`` on the chosen side,
+    or its real best ask is above ``ENTRY_HI_CENTS`` (97c, the rule's own
+    band ceiling): both cases mean "not fillable", not "a loss". An entry
+    with no yet-known outcome is dropped silently (not yet settled), same
+    discipline as ``build_trade_rows``.
+
+    Returns ``(rows, n_not_fillable)``. Each row carries ``roi``/
+    ``cluster_key`` (station, settlement_date) for ``clustered_bootstrap``,
+    plus ``ts`` (the entry's own first-qualifying poll time, for the
+    verdict's "first N by first-qualifying time" ordering) and
+    ``displayed_ask_cents`` (for the 90-97c secondary-band split).
+    """
+    rows: "list[dict]" = []
+    n_not_fillable = 0
+    for e in entries:
+        row = row_by_key.get((e["ticker"], e["ts"]))
+        side = e["side"].lower()
+        best_cents = _h4r_h5_fillable_ask_cents(row, side)
+        if best_cents is None or best_cents > ENTRY_HI_CENTS:
+            n_not_fillable += 1
+            continue
+        resolved_yes = outcomes.get(e["ticker"])
+        if resolved_yes is None:
+            continue  # not yet settled
+        won = resolved_yes if e["side"] == "YES" else (not resolved_yes)
+        p = best_cents / 100.0
+        fee = fee_fraction(p, fee_rate)
+        payoff = (1.0 if won else 0.0) - p - fee
+        roi = payoff / p if p else None
+        if roi is None:
+            continue
+        rows.append({
+            "ticker": e["ticker"], "ts": e["ts"], "won": won, "roi": roi,
+            "displayed_ask_cents": e["ask_cents"], "real_ask_cents": best_cents,
+            "cluster_key": (e["station"], e["date"]),
+        })
+    return rows, n_not_fillable
+
+
+def _h5_fill_for_entry(entry: dict, ticker_rows: "list[dict]") -> dict:
+    """Simulate H5's maker fill for one trigger *entry* over *ticker_rows*
+    (every loaded row for that ticker, sorted ascending by ``ts``).
+
+    - **Immediate**: the trigger row's own best ask <= B (the displayed
+      cents at trigger) -- filled at that best ask.
+    - **Resting**: otherwise, the first LATER row (same ticker, same side)
+      whose best ask is STRICTLY below B -- filled at B itself. An equal
+      ask does not fill (price priority is a conservative stand-in for
+      unknown queue position -- see the amendment).
+    - **Expiry**: unfilled if no such row exists before
+      ``minutes_to_settlement <= 0`` or the ticker's last loaded row.
+
+    A row whose book status isn't ``'ok'`` has no usable best ask (see
+    ``_h4r_h5_fillable_ask_cents``) and is simply skipped -- it neither
+    triggers an immediate fill nor a resting match, the scan just
+    continues to the next row.
+
+    Returns ``{"filled", "fill_cents", "immediate", "trigger_ok"}`` --
+    ``trigger_ok`` records whether the TRIGGER row itself had a known
+    ('ok') book status, for the fill-rate diagnostic's own denominator.
+    """
+    side = entry["side"].lower()
+    B = entry["ask_cents"]
+    trigger_ts = entry["ts"]
+
+    trigger_row = None
+    later_rows: "list[dict]" = []
+    for row in ticker_rows:
+        if trigger_row is None and row.get("ts") == trigger_ts:
+            trigger_row = row
+            continue
+        if trigger_row is not None:
+            later_rows.append(row)
+
+    if trigger_row is None:
+        return {"filled": False, "fill_cents": None, "immediate": False, "trigger_ok": False}
+
+    trigger_ok = trigger_row.get(f"{side}_book_status") == "ok"
+    best0 = _h4r_h5_fillable_ask_cents(trigger_row, side)
+    if best0 is not None and best0 <= B:
+        return {"filled": True, "fill_cents": best0, "immediate": True, "trigger_ok": trigger_ok}
+
+    for row in later_rows:
+        mins_left = row.get("minutes_to_settlement")
+        if mins_left is not None and mins_left <= 0:
+            break
+        best = _h4r_h5_fillable_ask_cents(row, side)
+        if best is not None and best < B:
+            return {"filled": True, "fill_cents": float(B), "immediate": False,
+                     "trigger_ok": trigger_ok}
+
+    return {"filled": False, "fill_cents": None, "immediate": False, "trigger_ok": trigger_ok}
+
+
+def score_h5_entries(
+    entries: "list[dict]",
+    rows_by_ticker: "dict[str, list[dict]]",
+    outcomes: "dict[str, bool]",
+) -> "tuple[list[dict], dict]":
+    """H5: simulate the maker fill for every Rule-A trigger *entry*, then
+    score the FILLED ones (payoff with no fee, per the amendment) plus the
+    always-reported diagnostics: fill rate, win rate of filled vs unfilled
+    (adverse selection), and the ROI of the filled entries priced at the
+    displayed price instead of their actual fill price.
+
+    Returns ``(rows, diagnostics)``. *rows* carries ``roi``/``cluster_key``/
+    ``ts`` for ``clustered_bootstrap`` and the verdict's time ordering, built
+    only from filled entries with a now-known outcome.
+    """
+    rows: "list[dict]" = []
+    n_trigger_ok = n_filled_trigger_ok = 0
+    n_filled_known = n_unfilled_known = 0
+    wins_filled = wins_unfilled = 0
+    displayed_rois: "list[float]" = []
+
+    for e in entries:
+        fill = _h5_fill_for_entry(e, rows_by_ticker.get(e["ticker"], []))
+        if fill["trigger_ok"]:
+            n_trigger_ok += 1
+            if fill["filled"]:
+                n_filled_trigger_ok += 1
+
+        resolved_yes = outcomes.get(e["ticker"])
+        if resolved_yes is None:
+            continue  # not yet settled
+        won = resolved_yes if e["side"] == "YES" else (not resolved_yes)
+
+        if not fill["filled"]:
+            n_unfilled_known += 1
+            if won:
+                wins_unfilled += 1
+            continue
+
+        n_filled_known += 1
+        if won:
+            wins_filled += 1
+
+        p = fill["fill_cents"] / 100.0
+        if p:
+            roi = ((1.0 if won else 0.0) - p) / p
+            rows.append({
+                "ticker": e["ticker"], "ts": e["ts"], "won": won, "roi": roi,
+                "cluster_key": (e["station"], e["date"]),
+            })
+
+        p_displayed = e["ask_cents"] / 100.0
+        if p_displayed:
+            displayed_rois.append(((1.0 if won else 0.0) - p_displayed) / p_displayed)
+
+    diagnostics = {
+        "fill_rate": (n_filled_trigger_ok / n_trigger_ok) if n_trigger_ok else None,
+        "n_trigger_ok": n_trigger_ok,
+        "win_rate_filled": (wins_filled / n_filled_known) if n_filled_known else None,
+        "n_filled_known": n_filled_known,
+        "win_rate_unfilled": (wins_unfilled / n_unfilled_known) if n_unfilled_known else None,
+        "n_unfilled_known": n_unfilled_known,
+        "roi_at_displayed": (
+            sum(displayed_rois) / len(displayed_rois) if displayed_rois else None
+        ),
+    }
+    return rows, diagnostics
+
+
+def h4r_h5_verdict(
+    rows: "list[dict]", n_resamples: int = 10_000, seed: int = 1545,
+) -> dict:
+    """The amendment's own decision ladder, for either H4-R or H5's already
+    FILLED/TRADED+resolved *rows* (each needs ``ts``, ``roi``,
+    ``cluster_key``):
+
+    - below 400 resolved: ``"collecting"`` (no stats).
+    - 400-999: ``"first read (descriptive)"`` -- stats over every resolved
+      row so far, no decision.
+    - >= 1,000: score EXACTLY the first 1,000 resolved rows, ordered by
+      first-qualifying ``ts`` (never the most recent 1,000, and never all of
+      them) -- ``"ELIGIBLE"`` (mean > 0 and p5 > 0), ``"DROP"`` (mean <= 0),
+      else ``"CONTINUE"``.
+    - >= 2,000: score EXACTLY the first 2,000 the same way -- ``"ELIGIBLE"``
+      or ``"DROP"`` (an inconclusive 2,000-read collapses to DROP, per the
+      amendment's own stopping rule; there is no checkpoint past 2,000).
+
+    Reuses ``clustered_bootstrap`` unchanged -- *n_resamples*/*seed* pass
+    straight through (the CLI/evaluator default is 10,000 at seed 1545;
+    ``daily_health_report.py`` must use a smaller *n_resamples* for display
+    only, and label it as such, never silently swap the decision-grade
+    bootstrap for a cheaper one).
+    """
+    n = len(rows)
+    if n < H4R_H5_FIRST_READ_N:
+        return {"n": n, "status": "collecting", "n_scored": 0, "boot": None}
+
+    rows_sorted = sorted(
+        rows, key=lambda r: _parse_ts(r["ts"]) or datetime.min.replace(tzinfo=timezone.utc)
+    )
+
+    if n < H4R_H5_CHECKPOINT_N:
+        boot = clustered_bootstrap(rows_sorted, n_resamples=n_resamples, seed=seed)
+        return {"n": n, "status": "first read (descriptive)", "n_scored": n, "boot": boot}
+
+    if n < H4R_H5_FINAL_N:
+        scored = rows_sorted[:H4R_H5_CHECKPOINT_N]
+        boot = clustered_bootstrap(scored, n_resamples=n_resamples, seed=seed)
+        if boot["mean_roi"] is None:
+            status = "CONTINUE"
+        elif boot["mean_roi"] > 0 and boot["p5"] is not None and boot["p5"] > 0:
+            status = "ELIGIBLE"
+        elif boot["mean_roi"] <= 0:
+            status = "DROP"
+        else:
+            status = "CONTINUE"
+        return {"n": n, "status": status, "n_scored": len(scored), "boot": boot}
+
+    scored = rows_sorted[:H4R_H5_FINAL_N]
+    boot = clustered_bootstrap(scored, n_resamples=n_resamples, seed=seed)
+    if (boot["mean_roi"] is not None and boot["mean_roi"] > 0
+            and boot["p5"] is not None and boot["p5"] > 0):
+        status = "ELIGIBLE"
+    else:
+        status = "DROP"
+    return {"n": n, "status": status, "n_scored": len(scored), "boot": boot}
+
+
+def evaluate_h4r_h5(
+    since: str = T0_R,
+    until: "str | None" = None,
+    fee_rate: float = DEFAULT_FEE_RATE,
+    db_path: "Path | None" = DEFAULT_DB_PATH,
+    snapshot_base: Path = SNAPSHOTS_JSONL,
+    gamma_cache_path: "Path | None" = DEFAULT_GAMMA_CACHE_PATH,
+    n_resamples: int = 10_000,
+) -> dict:
+    """Load -> trigger (Rule A, reused) -> score H4-R (primary 80-97c,
+    secondary 90-97c) and H5 -> verdict each, per the amendment.
+
+    Returns ``{"since", "until", "h4r_primary", "h4r_secondary", "h5"}``.
+    ``h4r_primary``/``h4r_secondary`` add ``n_not_fillable``/``n_entries``
+    to ``h4r_h5_verdict``'s own dict; ``h5`` adds ``score_h5_entries``'s
+    diagnostics (fill rate, win rate filled/unfilled, ROI at displayed).
+    """
+    rows = load_h4r_h5_snapshots(since=since, until=until, base=snapshot_base)
+    entries = select_first_qualifying_entries(rows)  # Rule A trigger, 80-97c
+
+    row_by_key: "dict[tuple, dict]" = {(r.get("ticker"), r.get("ts")): r for r in rows}
+    rows_by_ticker: "dict[str, list[dict]]" = defaultdict(list)
+    for r in rows:
+        rows_by_ticker[r.get("ticker")].append(r)
+    for ticker_rows in rows_by_ticker.values():
+        ticker_rows.sort(
+            key=lambda r: _parse_ts(r.get("ts")) or datetime.min.replace(tzinfo=timezone.utc)
+        )
+
+    tickers = {e["ticker"] for e in entries}
+    outcomes = load_outcomes(tickers, db_path=db_path, gamma_cache_path=gamma_cache_path)
+
+    secondary_entries = [e for e in entries if e["ask_cents"] >= 90]  # H4-D band, 90-97c
+    h4r_rows, n_not_fillable = score_h4r_entries(entries, row_by_key, outcomes, fee_rate=fee_rate)
+    h4r_secondary_rows, n_not_fillable_secondary = score_h4r_entries(
+        secondary_entries, row_by_key, outcomes, fee_rate=fee_rate
+    )
+    h5_rows, h5_diagnostics = score_h5_entries(entries, rows_by_ticker, outcomes)
+
+    h4r_primary = {
+        **h4r_h5_verdict(h4r_rows, n_resamples=n_resamples),
+        "n_not_fillable": n_not_fillable, "n_entries": len(entries),
+    }
+    h4r_secondary = {
+        **h4r_h5_verdict(h4r_secondary_rows, n_resamples=n_resamples),
+        "n_not_fillable": n_not_fillable_secondary, "n_entries": len(secondary_entries),
+    }
+    h5 = {**h4r_h5_verdict(h5_rows, n_resamples=n_resamples), **h5_diagnostics}
+
+    return {
+        "since": since, "until": until,
+        "h4r_primary": h4r_primary, "h4r_secondary": h4r_secondary, "h5": h5,
+    }
 
 
 # ---------------------------------------------------------------------------
