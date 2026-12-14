@@ -284,6 +284,11 @@ class TestBuildRealOrderBook:
         assert "Capture health (24h): 2 rows displayed" in text
         assert "Spread (best ask vs displayed" in text
         assert "H4 at real ask: n=1" in text
+        # Issue #1581 specifies 400 as the first-read threshold for THIS
+        # section -- a smaller, separate number from the H4 forward test's
+        # own final checkpoint (ISSUE_1545_FINAL_N = 4000).
+        assert dhr.REAL_ASK_FIRST_READ_N == 400
+        assert "(needs >= 400 for a read)" in text
         assert "Displayed price: mean ROI" in text
         assert "Real ask:        mean ROI" in text
         assert "Not fillable (ask >97c or empty book): 1/2 (50%)" in text

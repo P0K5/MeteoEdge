@@ -60,7 +60,6 @@ from src.data.log_error_classes import section as _build_log_errors  # noqa: E40
 from src.scripts.favourite_rule_eval import (  # noqa: E402
     DEFAULT_FEE_RATE as _H4_DEFAULT_FEE_RATE,
     ENTRY_HI_CENTS as _H4_ENTRY_HI_CENTS,
-    ISSUE_1545_FINAL_N,
     _fmt_pct as _fmt_roi_pct,
     _file_date as _h4_file_date,
     _parse_ts as _h4_parse_ts,
@@ -147,6 +146,11 @@ H4_SPREAD_BANDS: "tuple[tuple[int, int, str], ...]" = (
     (H4_ZONE_ASK_MIN_CENTS, 84, "75-84"), (85, 89, "85-89"),
     (90, _H4_ENTRY_HI_CENTS, "90-97"), (98, H4_ZONE_ASK_MAX_CENTS, "98-99"),
 )
+#: First read of H4 at the real ask (issue #1581) -- a smaller, separate
+#: threshold from the forward test's own final checkpoint (ISSUE_1545_FINAL_N
+#: = 4000), since real-ask coverage only exists since book capture started
+#: (#1579/#1580) and will take far longer to reach the H4 final itself.
+REAL_ASK_FIRST_READ_N = 400
 
 # issue #1495 requirement 6: staleness safety net for promoted cities'
 # emos_primary coefficients. The daily refresh (scripts/run_emos_shadow.py
@@ -1401,17 +1405,17 @@ def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
             for r in rows_7d
         )
         if not has_any_book_status:
-            lines.append(f"  H4 at real ask: n=0 (needs >= {ISSUE_1545_FINAL_N} for a read) "
+            lines.append(f"  H4 at real ask: n=0 (needs >= {REAL_ASK_FIRST_READ_N} for a read) "
                          "-- no book data yet.")
             lines.append("")
         else:
             cmp_result = _h4_real_ask_comparison(rows_7d)
             if cmp_result is None or not cmp_result["n_covered"]:
-                lines.append(f"  H4 at real ask: n=0 (needs >= {ISSUE_1545_FINAL_N} for a read)")
+                lines.append(f"  H4 at real ask: n=0 (needs >= {REAL_ASK_FIRST_READ_N} for a read)")
                 lines.append("")
             else:
                 n = cmp_result["real_ask"]["n"]
-                lines.append(f"  H4 at real ask: n={n} (needs >= {ISSUE_1545_FINAL_N} for a read)")
+                lines.append(f"  H4 at real ask: n={n} (needs >= {REAL_ASK_FIRST_READ_N} for a read)")
                 lines.append(
                     f"    Displayed price: mean ROI {_fmt_roi_pct(cmp_result['displayed']['mean_roi'])}  "
                     f"95% CI [{_fmt_roi_pct(cmp_result['displayed']['ci_lo'])}, "
