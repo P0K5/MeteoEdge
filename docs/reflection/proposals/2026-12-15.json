@@ -1,0 +1,572 @@
+{
+  "run_date": "2026-12-15",
+  "mode": "project",
+  "projects": [
+    "MeteoEdge"
+  ],
+  "transcripts_analyzed": [
+    "5c8d0c1e-00ea-4c65-8af5-40660682c268.jsonl",
+    "66f4956c-d322-40de-adad-42d3964db59e.jsonl",
+    "agent-a099a80a2fb989ca9.jsonl",
+    "agent-a183e568fc43a6dea.jsonl",
+    "agent-a1dbf833e57f9a455.jsonl",
+    "agent-a2194908e74ee1ea8.jsonl",
+    "agent-a2da6ebf0d4f1bc40.jsonl",
+    "agent-a30a9d24e311c0716.jsonl",
+    "agent-a475882ae0086e44f.jsonl",
+    "agent-a49d743a46ea56a27.jsonl",
+    "agent-a58945c3e51fec56f.jsonl",
+    "agent-a5c186bbb2f3372f5.jsonl",
+    "agent-a6cde440e78b747e3.jsonl",
+    "agent-a70ea17cd12d0daea.jsonl",
+    "agent-a76ff168e7fb40f7c.jsonl",
+    "agent-a85aee971f9699fde.jsonl",
+    "agent-a85ce2be6b2682110.jsonl",
+    "agent-aa22dde6f6e19dde3.jsonl",
+    "agent-aa3b74b333cb7db0e.jsonl",
+    "agent-aa736dd0620ae3380.jsonl",
+    "agent-ab12ac4d3c536b7ef.jsonl",
+    "agent-ab81f7d43aeacd891.jsonl",
+    "agent-ab82eb9ddb3d3ae8d.jsonl",
+    "agent-ab9e494c340f90bab.jsonl",
+    "agent-ac486b207fd940df5.jsonl",
+    "agent-ac8a080e4b7e29637.jsonl",
+    "agent-ae42a24b988f1d6f9.jsonl",
+    "agent-aec6467ca3d80bc0b.jsonl",
+    "bebfeefa-0834-445b-a4ad-c9bedd98f40b.jsonl",
+    "c9bbcd88-e196-4ff9-aab5-c41cf33ef5cd.jsonl"
+  ],
+  "baseline": {
+    "MeteoEdge": {
+      "tokens_per_completed_issue": 3027152,
+      "delta_vs_previous": "+44.6% (2093638 -> 3027152)",
+      "note": "Not a process regression signal: Opus share of cache-write volume rose from ~29% (prev window) to ~62%, and Opus averages ~920 output tokens/message vs ~120 for Sonnet. The long-running c9bbcd88 session also overlaps the previous window."
+    }
+  },
+  "triage": "DeepSeek cheap pass (reflect_triage.py, 390 raw findings); high-signal subset verified by spot-reading cited turns.",
+  "proposals": [
+    {
+      "id": "P1",
+      "kind": "fix",
+      "category": "poor-query",
+      "placement": {
+        "current": "profile",
+        "proposed": "profile",
+        "reason": "Invocation is specific to this repo's machine setup"
+      },
+      "target_files": [
+        "MeteoEdge:.claude/team-profile.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a183e568fc43a6dea.jsonl",
+          "turns": [
+            36,
+            37,
+            38,
+            39
+          ],
+          "quote": "graphify: command not found -> pip install"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a30a9d24e311c0716.jsonl",
+          "turns": [
+            39,
+            40,
+            41,
+            42
+          ],
+          "quote": "~10 turns incl. 120s `find /` to locate graphify"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ac8a080e4b7e29637.jsonl",
+          "turns": [
+            29,
+            30,
+            31,
+            32
+          ],
+          "quote": "pip install graphifyy, python -m graphifyy"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-aa736dd0620ae3380.jsonl",
+          "turns": [
+            36,
+            46,
+            52,
+            71
+          ],
+          "quote": "find / timeout before locating graphify.exe"
+        }
+      ],
+      "diff_summary": "Codebase navigation: state `python -m graphify query` as the invocation; bare `graphify` is not on PATH; don't pip-install. Seen in 12 of 26 subagent transcripts.",
+      "expected_impact": "~3-10 turns (~15-40k tokens incl. cache reads) saved per spawn that explores code",
+      "confidence": "high"
+    },
+    {
+      "id": "P2",
+      "kind": "fix",
+      "category": "vague-instruction",
+      "placement": {
+        "current": "profile",
+        "proposed": "profile",
+        "reason": "Machine RAM constraint + project test command"
+      },
+      "target_files": [
+        "MeteoEdge:.claude/team-profile.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "c9bbcd88-e196-4ff9-aab5-c41cf33ef5cd.jsonl",
+          "turns": [
+            12013,
+            12017
+          ],
+          "quote": "I had to stop the python scripts because they were killing my ram"
+        }
+      ],
+      "diff_summary": "Profile told agents to run the full parallel suite before every push, contradicting the user's standing rule (targeted single-process locally, full suite in CI). Reworded the Commands section.",
+      "expected_impact": "Avoids a user interruption and a ~4k-test local run per dev spawn",
+      "confidence": "high"
+    },
+    {
+      "id": "P3",
+      "kind": "fix",
+      "category": "vague-instruction",
+      "placement": {
+        "current": "profile",
+        "proposed": "profile",
+        "reason": "Incident is project-local; could be promoted if seen elsewhere"
+      },
+      "target_files": [
+        "MeteoEdge:.claude/team-profile.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-aec6467ca3d80bc0b.jsonl",
+          "turns": [
+            115,
+            156
+          ],
+          "quote": "head commit message body contains the literal skip marker"
+        }
+      ],
+      "diff_summary": "Known pitfalls: never write the literal skip-ci marker anywhere in a commit message.",
+      "expected_impact": "Avoids a CI-suppressed round-trip (~20k tokens) when it occurs",
+      "confidence": "medium"
+    },
+    {
+      "id": "P4",
+      "kind": "fix",
+      "category": "poor-query",
+      "placement": {
+        "current": "profile",
+        "proposed": "profile",
+        "reason": "Interpreter/venv layout is project-specific"
+      },
+      "target_files": [
+        "MeteoEdge:.claude/team-profile.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a85aee971f9699fde.jsonl",
+          "turns": [
+            490,
+            493,
+            496,
+            500
+          ],
+          "quote": "ImportError with system python; probing .venv-win"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ac486b207fd940df5.jsonl",
+          "turns": [
+            146,
+            147,
+            151,
+            152
+          ],
+          "quote": "jq not installed"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "c9bbcd88-e196-4ff9-aab5-c41cf33ef5cd.jsonl",
+          "turns": [
+            6539,
+            6548
+          ],
+          "quote": "background watcher used jq"
+        }
+      ],
+      "diff_summary": "Agent environment: system python is the local interpreter; .venv-win has the polymarket SDK but lacks pandas; jq is absent, use gh --jq.",
+      "expected_impact": "~3-4 turns per affected spawn",
+      "confidence": "medium"
+    },
+    {
+      "id": "P5",
+      "kind": "fix",
+      "category": "vague-instruction",
+      "placement": {
+        "current": "global",
+        "proposed": "global",
+        "reason": "codebase-nav step 1 sends agents to pip-install when the module is installed but its script is off PATH; fix has no project nouns"
+      },
+      "target_files": [
+        "agent-team:skills/codebase-nav/SKILL.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a2da6ebf0d4f1bc40.jsonl",
+          "turns": [
+            19,
+            20,
+            28,
+            32
+          ],
+          "quote": "pip install graphifyy and python -m graphifyy, all failing"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a58945c3e51fec56f.jsonl",
+          "turns": [
+            47,
+            55,
+            58,
+            61
+          ],
+          "quote": "~8 turns installing and locating the binary"
+        }
+      ],
+      "diff_summary": "Step 1: try `python -m graphify` before installing; install only if the module is missing.",
+      "expected_impact": "Same as P1 for any project whose graphify script is off PATH",
+      "confidence": "high"
+    },
+    {
+      "id": "P6",
+      "kind": "fix",
+      "category": "verbosity",
+      "placement": {
+        "current": "global",
+        "proposed": "global",
+        "reason": "Waiting on CI is generic dev-workflow behaviour; no guidance exists today"
+      },
+      "target_files": [
+        "agent-team:skills/dev-workflow/SKILL.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a183e568fc43a6dea.jsonl",
+          "turns": [
+            659,
+            662,
+            664,
+            667
+          ],
+          "quote": "~15 no-op Bash calls (echo idle, true, :)"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-aa3b74b333cb7db0e.jsonl",
+          "turns": [
+            792,
+            804,
+            812,
+            818
+          ],
+          "quote": "polled empty output file ~27 times"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ab82eb9ddb3d3ae8d.jsonl",
+          "turns": [
+            725,
+            738,
+            741,
+            755
+          ],
+          "quote": "re-read empty output file 8 times"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a58945c3e51fec56f.jsonl",
+          "turns": [
+            466,
+            467,
+            570,
+            571
+          ],
+          "quote": "bare sleep blocked by harness"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "c9bbcd88-e196-4ff9-aab5-c41cf33ef5cd.jsonl",
+          "turns": [
+            5226,
+            5246,
+            5286,
+            5314
+          ],
+          "quote": "gh pr checks 1494 repeated 6+ times"
+        }
+      ],
+      "diff_summary": "Add a 'Waiting for CI' rule: one background `gh pr checks --watch`, then stop; no sleeps, no-op commands or re-reads of empty output.",
+      "expected_impact": "~10-25 wasted turns per dev spawn that waits on CI (each re-reads the cached context, ~50-100k cache-read tokens)",
+      "confidence": "medium"
+    },
+    {
+      "id": "P7",
+      "kind": "fix",
+      "category": "redundant-context",
+      "placement": {
+        "current": "global",
+        "proposed": "global",
+        "reason": "board-status always sends agents to session-context.env even when the spawn prompt pre-resolved the ID"
+      },
+      "target_files": [
+        "agent-team:skills/board-status/SKILL.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a85ce2be6b2682110.jsonl",
+          "turns": [
+            30,
+            36
+          ],
+          "quote": "item ID already provided verbatim in the turn-0 prompt"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ac486b207fd940df5.jsonl",
+          "turns": [
+            48,
+            49,
+            50,
+            53
+          ],
+          "quote": "grepped, got nothing, full bootstrap refresh"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-aec6467ca3d80bc0b.jsonl",
+          "turns": [
+            36,
+            39
+          ],
+          "quote": "acknowledged it was redundant"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-aa3b74b333cb7db0e.jsonl",
+          "turns": [
+            270,
+            274,
+            295
+          ],
+          "quote": "ran a GraphQL lookup the skill forbids"
+        }
+      ],
+      "diff_summary": "Use the item ID from the spawn prompt when given; only grep/bootstrap when it isn't.",
+      "expected_impact": "~2-4 turns per dev spawn",
+      "confidence": "medium"
+    },
+    {
+      "id": "P8",
+      "kind": "user",
+      "category": "poor-query",
+      "placement": {
+        "current": "user",
+        "proposed": "user",
+        "reason": "Windows + Git Bash path quirks belong to this machine, not any project"
+      },
+      "target_files": [
+        "user:~/.claude/CLAUDE.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a2194908e74ee1ea8.jsonl",
+          "turns": [
+            23,
+            24,
+            25,
+            26
+          ],
+          "quote": "unquoted Windows path mangled by bash"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ab12ac4d3c536b7ef.jsonl",
+          "turns": [
+            19,
+            20,
+            21,
+            22
+          ],
+          "quote": "backslashes stripped, 3 failed gh calls"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "c9bbcd88-e196-4ff9-aab5-c41cf33ef5cd.jsonl",
+          "turns": [
+            195,
+            196,
+            200,
+            201
+          ],
+          "quote": "/c/Users path Windows Python cannot open"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "c9bbcd88-e196-4ff9-aab5-c41cf33ef5cd.jsonl",
+          "turns": [
+            13244,
+            13245,
+            13248
+          ],
+          "quote": "/tmp path invisible to Windows Python"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a5c186bbb2f3372f5.jsonl",
+          "turns": [
+            110,
+            114
+          ],
+          "quote": "find / timed out after 120s"
+        }
+      ],
+      "diff_summary": "Add a 'Windows shell' note: in Bash use forward-slash C:/ paths (valid for bash and Windows Python), never /tmp or /c/... for files Python reads, never `find /`, no jq. Not a repo file: applied by the user, not via PR.",
+      "expected_impact": "~2-4 turns per spawn; 10+ occurrences in this window",
+      "confidence": "medium"
+    },
+    {
+      "id": "P9",
+      "kind": "fix",
+      "category": "vague-instruction",
+      "placement": {
+        "current": "global",
+        "proposed": "global",
+        "reason": "dev-workflow already mandates the operational GH_TOKEN; agents still skipped it 3 times. Needs cross-project confirmation"
+      },
+      "target_files": [
+        "agent-team:skills/dev-workflow/SKILL.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a2da6ebf0d4f1bc40.jsonl",
+          "turns": [
+            136,
+            321
+          ],
+          "quote": "PR authored by P0K5, the reviewer-only account"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ab9e494c340f90bab.jsonl",
+          "turns": [
+            107,
+            180
+          ],
+          "quote": "close PR #1541 and recreate"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a1dbf833e57f9a455.jsonl",
+          "turns": [
+            222,
+            297
+          ],
+          "quote": "opened PR with default credentials"
+        }
+      ],
+      "diff_summary": "JSON only: consider a `gh api user -q .login` identity check right before `gh pr create`.",
+      "expected_impact": "Avoids a close-and-recreate PR cycle (~30k tokens) when it fires",
+      "confidence": "low"
+    },
+    {
+      "id": "P10",
+      "kind": "fix",
+      "category": "vague-instruction",
+      "placement": {
+        "current": "global",
+        "proposed": "global",
+        "reason": "Agents built against the original issue body and missed PM amendments; unclear if amendments landed before or after spawn"
+      },
+      "target_files": [
+        "agent-team:skills/dev-workflow/SKILL.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ab82eb9ddb3d3ae8d.jsonl",
+          "turns": [
+            396
+          ],
+          "quote": "implemented only the original issue body"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-a5c186bbb2f3372f5.jsonl",
+          "turns": [
+            939
+          ],
+          "quote": "PR opened without reading the amended issue body"
+        }
+      ],
+      "diff_summary": "JSON only: re-fetch the issue body immediately before opening the PR.",
+      "expected_impact": "Avoids a review round (~50k tokens) when it fires",
+      "confidence": "low"
+    },
+    {
+      "id": "P11",
+      "kind": "fix",
+      "category": "poor-query",
+      "placement": {
+        "current": "global",
+        "proposed": "global",
+        "reason": "Generic: searching a stale local checkout"
+      },
+      "target_files": [
+        "agent-team:skills/codebase-nav/SKILL.md"
+      ],
+      "evidence": [
+        {
+          "project": "MeteoEdge",
+          "transcript": "agent-ae42a24b988f1d6f9.jsonl",
+          "turns": [
+            35,
+            36,
+            45,
+            52
+          ],
+          "quote": "greps against stale local checkout returned empty"
+        },
+        {
+          "project": "MeteoEdge",
+          "transcript": "c9bbcd88-e196-4ff9-aab5-c41cf33ef5cd.jsonl",
+          "turns": [
+            9037,
+            9052,
+            9056
+          ],
+          "quote": "local checkout 4 commits behind"
+        }
+      ],
+      "diff_summary": "JSON only: when a symbol is missing, `git fetch` and search origin/master before concluding it doesn't exist.",
+      "expected_impact": "~3 turns when it fires",
+      "confidence": "low"
+    }
+  ]
+}

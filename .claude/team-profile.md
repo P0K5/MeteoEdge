@@ -33,11 +33,18 @@ remote host, a web dashboard. Specs in `docs/`, design specs in `docs/design/`.
 - Non-Anthropic model backends: the launcher must set
   `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` — values
   per backend in `docs/OPERATIONS.md` → "Agent Team (Claude Code)".
+- Local interpreter: system `python` (has pandas, xdist, flake8, graphify).
+  `.venv-win` has the `polymarket` SDK but not pandas — tests that import the
+  SDK are verified in CI, not locally. `jq` is not installed: use `gh --jq`.
 
-## Commands — run exactly what CI runs, before every push
+## Commands — what CI runs
 
 - Lint: `python -m flake8 src/` (whole tree) and `bash scripts/check_prompt_drift.sh`
-- Test: `python -m pytest src/tests -q -n auto --dist loadfile` (full suite)
+  — run both locally before every push.
+- Test (CI): `python -m pytest src/tests -q -n auto --dist loadfile` (full suite).
+  **Do not run the full suite locally** — the parallel run exhausts the user's
+  RAM. Locally run only the tests you touched, single-process:
+  `python -m pytest <test files> -q -p no:xdist`; CI runs the full suite.
 - Typecheck / build: n/a
 
 ## Test conventions
@@ -100,7 +107,9 @@ remote host, a web dashboard. Specs in `docs/`, design specs in `docs/design/`.
 
 ## Codebase navigation
 
-- graphify: yes — `graphify-out/graph.json` is committed, updated on pushes to
+- graphify: yes — invoke as `python -m graphify query "..."` (the bare
+  `graphify` command is not on PATH; do not pip-install it).
+  `graphify-out/graph.json` is committed, updated on pushes to
   `master` by `graphify-update.yml`, and rebuilt weekly with
   `--backend deepseek` (`DEEPSEEK_API_KEY`). PRs must not touch `graphify-out/`
   (CI guard). A local git hook rebuilds the graph on branch switch — stage
@@ -121,3 +130,6 @@ remote host, a web dashboard. Specs in `docs/`, design specs in `docs/design/`.
 - Several past P0s were bugs in `src/scripts/daily_health_report.py`, not in the bot.
 - Parallel agents have overwritten each other's PR bodies (#1375/#1376/#1363):
   re-read the body via the API after creating or editing a PR.
+- GitHub honours a literal `[skip ci]` **anywhere** in a commit message,
+  including a quoted bullet in the body — it silently suppresses every check
+  (#1535). Never write that marker in a commit message on a PR branch.
