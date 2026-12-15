@@ -163,52 +163,33 @@ class TestSpreadStats:
 
 
 # ---------------------------------------------------------------------------
-# _h4_real_ask_comparison -- A.3
+# _fmt_h4r_h5_verdict -- A.3 (issue #1584, replaces the old
+# ``_h4_real_ask_comparison``/"H4 at real ask" sub-block tested above #1582)
 # ---------------------------------------------------------------------------
 
-class TestRealAskComparison:
-    def test_no_entries_returns_none(self):
-        rows = [_snap("A", yes_ask=50, no_ask=50)]  # out of Rule A's [80,97] band
-        assert dhr._h4_real_ask_comparison(rows) is None
+class TestFmtH4rH5Verdict:
+    def test_no_resolved_trades_yet(self):
+        lines = dhr._fmt_h4r_h5_verdict(
+            "H4-R 80-97c (primary)",
+            {"n": 5, "status": "collecting", "n_scored": 0, "boot": None},
+        )
+        text = "\n".join(lines)
+        assert "n resolved: 5" in text
+        assert "status: collecting" in text
+        assert "no resolved trades yet" in text
 
-    def test_real_ask_roi_recomputed_on_same_subset_as_displayed(self, monkeypatch):
-        rows = [
-            # Rule A qualifies on NO at 85c; book ok, real ask worse (0.90 vs displayed 0.85)
-            _snap("A", yes_ask=15, no_ask=85, no_book_status="ok",
-                  no_ask_levels=_levels(0.90)),
-            # Rule A qualifies on NO at 85c; book empty -- not fillable, excluded from ROI
-            _snap("B", yes_ask=15, no_ask=85, no_book_status="empty"),
-        ]
-        monkeypatch.setattr(dhr, "_h4_load_outcomes",
-                            lambda tickers: {"A": False, "B": False})
-        result = dhr._h4_real_ask_comparison(rows, n_resamples=200)
-        assert result["n_entries"] == 2
-        assert result["n_known_status"] == 2       # A (ok) + B (empty)
-        assert result["n_not_fillable"] == 1        # B (empty book)
-        assert result["n_covered"] == 1             # only A has a usable real ask
-        assert result["displayed"]["n"] == 1
-        assert result["real_ask"]["n"] == 1
-        # Real ask (90c) costs more than displayed (85c) for the same NO win,
-        # so real-ask ROI must be strictly worse (lower) than displayed ROI.
-        assert result["real_ask"]["mean_roi"] < result["displayed"]["mean_roi"]
-
-    def test_ask_above_entry_hi_cents_counts_as_not_fillable(self, monkeypatch):
-        rows = [_snap("A", yes_ask=15, no_ask=85, no_book_status="ok",
-                      no_ask_levels=_levels(0.99))]  # 99c > ENTRY_HI_CENTS (97)
-        monkeypatch.setattr(dhr, "_h4_load_outcomes", lambda tickers: {"A": False})
-        result = dhr._h4_real_ask_comparison(rows, n_resamples=200)
-        assert result["n_not_fillable"] == 1
-        assert result["n_known_status"] == 1
-        # still "covered" -- it has a real price, just not a fillable one
-        assert result["n_covered"] == 1
-
-    def test_unknown_status_entries_excluded_entirely(self, monkeypatch):
-        rows = [_snap("A", yes_ask=15, no_ask=85)]  # no_book_status is None ("missing")
-        monkeypatch.setattr(dhr, "_h4_load_outcomes", lambda tickers: {"A": False})
-        result = dhr._h4_real_ask_comparison(rows, n_resamples=200)
-        assert result["n_known_status"] == 0
-        assert result["n_covered"] == 0
-        assert result["real_ask"]["n"] == 0
+    def test_renders_boot_stats_when_present(self):
+        lines = dhr._fmt_h4r_h5_verdict(
+            "H5",
+            {"n": 1200, "status": "ELIGIBLE", "n_scored": 1000, "boot": {
+                "n": 1000, "mean_roi": 0.02, "ci_lo": 0.005, "ci_hi": 0.035, "p5": 0.008,
+            }},
+        )
+        text = "\n".join(lines)
+        assert "n resolved: 1200" in text
+        assert "status: ELIGIBLE" in text
+        assert "mean ROI +2.00%" in text
+        assert "p5 +0.80%" in text
 
 
 # ---------------------------------------------------------------------------
@@ -269,7 +250,7 @@ class TestBuildRealOrderBook:
         assert "No snapshot data available" in text
         assert flags["status"] == "OK"
 
-    def test_placed_section_reports_capture_spread_and_real_ask(self, monkeypatch):
+    def test_placed_section_reports_capture_spread_and_h4r_h5(self, monkeypatch):
         rows = [
             _snap("A", ts="2026-12-14T11:00:00+00:00", yes_ask=15, no_ask=85,
                   no_book_status="ok", no_ask_levels=_levels(0.86)),
@@ -277,27 +258,39 @@ class TestBuildRealOrderBook:
                   no_book_status="empty"),
         ]
         monkeypatch.setattr(dhr, "_load_h4_book_snapshots", lambda since, **kw: rows)
-        monkeypatch.setattr(dhr, "_h4_load_outcomes",
-                            lambda tickers: {"A": False, "B": False})
+        monkeypatch.setattr(dhr, "_evaluate_h4r_h5", lambda n_resamples=2000: {
+            "since": dhr.T0_R, "until": None,
+            "h4r_primary": {"n": 5, "status": "collecting", "n_scored": 0, "boot": None,
+                             "n_not_fillable": 1, "n_entries": 6},
+            "h4r_secondary": {"n": 2, "status": "collecting", "n_scored": 0, "boot": None,
+                               "n_not_fillable": 0, "n_entries": 2},
+            "h5": {"n": 3, "status": "collecting", "n_scored": 0, "boot": None,
+                   "fill_rate": 0.5, "n_trigger_ok": 4, "win_rate_filled": 0.6,
+                   "n_filled_known": 3, "win_rate_unfilled": 0.2, "n_unfilled_known": 1,
+                   "roi_at_displayed": -0.05},
+        })
         lines, flags = dhr._build_real_order_book(None, NOW)
         text = "\n".join(lines)
         assert "Capture health (24h): 2 rows displayed" in text
         assert "Spread (best ask vs displayed" in text
-        assert "H4 at real ask: n=1" in text
-        # Issue #1581 specifies 400 as the first-read threshold for THIS
-        # section -- a smaller, separate number from the H4 forward test's
-        # own final checkpoint (ISSUE_1545_FINAL_N = 4000).
-        assert dhr.REAL_ASK_FIRST_READ_N == 400
-        assert "(needs >= 400 for a read)" in text
-        assert "Displayed price: mean ROI" in text
-        assert "Real ask:        mean ROI" in text
-        assert "Not fillable (ask >97c or empty book): 1/2 (50%)" in text
+        assert f"H4-R / H5 (pre-registered #1545, since {dhr.T0_R}):" in text
+        assert "[H4-R 80-97c (primary)] n resolved: 5" in text
+        assert "[H4-R 90-97c (secondary)] n resolved: 2" in text
+        assert "[H5] n resolved: 3" in text
+        assert "[H5] fill rate: 50% (n=4 triggered with ok book)" in text
+        assert "[H5] win rate filled vs unfilled (adverse selection): 60% (n=3) vs 20% (n=1)" in text
+        assert "[H5] ROI of filled entries at displayed price: -5.00%" in text
         # yes_book_status is never set on either row here (only the no side
         # qualifies/gets a status in this fixture), so the ok-ratio (1/4) is
         # genuinely below the WARN threshold -- this is the same WARN path
         # TestCaptureHealth exercises directly, just observed through the
         # full section's flags this time.
         assert flags["status"] == "WARN"
+
+    def test_real_ask_level_removed(self):
+        """issue #1584 removes ``REAL_ASK_FIRST_READ_N`` -- nothing else
+        uses it (the sub-block it gated is replaced by H4-R/H5)."""
+        assert not hasattr(dhr, "REAL_ASK_FIRST_READ_N")
 
     def test_silent_capture_outage_warns_in_flags(self, monkeypatch):
         rows = [_snap("A", ts="2026-12-14T11:00:00+00:00", yes_ask=80, no_ask=20)]

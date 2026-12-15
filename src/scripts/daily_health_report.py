@@ -58,16 +58,15 @@ if str(_HERE.parents[1]) not in sys.path:
 from src.logging_config import setup_logging  # noqa: E402
 from src.data.log_error_classes import section as _build_log_errors  # noqa: E402
 from src.scripts.favourite_rule_eval import (  # noqa: E402
-    DEFAULT_FEE_RATE as _H4_DEFAULT_FEE_RATE,
     ENTRY_HI_CENTS as _H4_ENTRY_HI_CENTS,
+    H4R_H5_CHECKPOINT_N,
+    H4R_H5_FINAL_N,
+    T0_R,
     _fmt_pct as _fmt_roi_pct,
     _file_date as _h4_file_date,
     _parse_ts as _h4_parse_ts,
-    build_trade_rows as _h4_build_trade_rows,
-    clustered_bootstrap as _h4_clustered_bootstrap,
-    load_outcomes as _h4_load_outcomes,
+    evaluate_h4r_h5 as _evaluate_h4r_h5,
     section as _build_favourite_rule_status,
-    select_first_qualifying_entries as _h4_select_first_qualifying_entries,
 )
 from src.strategy.favourite_pilot import section as _build_favourite_pilot_status  # noqa: E402
 from src.strategy.scanner import (  # noqa: E402
@@ -146,11 +145,6 @@ H4_SPREAD_BANDS: "tuple[tuple[int, int, str], ...]" = (
     (H4_ZONE_ASK_MIN_CENTS, 84, "75-84"), (85, 89, "85-89"),
     (90, _H4_ENTRY_HI_CENTS, "90-97"), (98, H4_ZONE_ASK_MAX_CENTS, "98-99"),
 )
-#: First read of H4 at the real ask (issue #1581) -- a smaller, separate
-#: threshold from the forward test's own final checkpoint (ISSUE_1545_FINAL_N
-#: = 4000), since real-ask coverage only exists since book capture started
-#: (#1579/#1580) and will take far longer to reach the H4 final itself.
-REAL_ASK_FIRST_READ_N = 400
 
 # issue #1495 requirement 6: staleness safety net for promoted cities'
 # emos_primary coefficients. The daily refresh (scripts/run_emos_shadow.py
@@ -1046,7 +1040,7 @@ def _format_1507_emit(label: str, row, indent: str = "    ") -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Real order book (H4 zone) -- issue #1581
+# Real order book (H4 zone) -- issue #1581, amended by #1584
 #
 # #1545's H4 favourite-longshot forward test has only ever been scored
 # against Gamma's displayed/mid price (`yes_ask`/`no_ask`), never a real
@@ -1055,19 +1049,21 @@ def _format_1507_emit(label: str, row, indent: str = "    ") -> list[str]:
 # per-side `*_book_status` ('ok'/'empty'/'error') for brackets displayed in
 # [H4_ZONE_ASK_MIN_CENTS, H4_ZONE_ASK_MAX_CENTS] = [75, 99]c, bounded to one
 # batched request/poll. This section asks three questions of that new data:
-# is capture actually working, how far is the real ask from the displayed
-# price, and does the H4 Rule A edge survive pricing at the real ask.
+# is capture actually working (A.1), how far is the real ask from the
+# displayed price (A.2), and -- per #1584's replacement of the original
+# #1582 "H4 at real ask" sub-block (A.3) -- do H4-R (taker at the real ask)
+# and H5 (maker resting at the displayed price) clear #1545's own
+# "Amendment 2026-12-14T19:09:07Z" pre-registered decision thresholds (A.3).
 #
-# `favourite_rule_eval.load_snapshots` projects each row down to the 9
-# fields its own pipeline needs and drops every book field -- so this
-# section has its own streaming, file-level-date-pruned reader below,
-# mirroring that module's memory discipline (``MemoryMax=3G`` on the
-# systemd unit) rather than reusing it directly. The ROI math itself
-# (`select_first_qualifying_entries`/`build_trade_rows`/
-# `clustered_bootstrap`/`fee_fraction`) IS reused, unchanged, from
-# `favourite_rule_eval` -- this module must never re-derive or diverge from
-# the forward test's own scoring, and never writes to any of that module's
-# own outputs or tables.
+# A.1/A.2 keep their own streaming, file-level-date-pruned 7-day reader
+# below (`favourite_rule_eval.load_snapshots` drops every book field, and
+# a 7-day window is all A.1/A.2 need). A.3 instead calls
+# `favourite_rule_eval.evaluate_h4r_h5` directly -- H4-R/H5 need the FULL
+# population since T0_R to reach their 1,000/2,000-market checkpoints, not
+# a trailing 7 days, and that function already owns its own loader and
+# scoring (issue #1584) -- this module must never re-derive or diverge from
+# that scoring, and never writes to any of that module's own outputs or
+# tables.
 # ---------------------------------------------------------------------------
 
 #: The fields `_load_h4_book_snapshots` keeps per row -- `favourite_rule_eval
@@ -1262,64 +1258,24 @@ def _h4_zone_spread_stats(rows: "list[dict]") -> dict:
     return {"by_band": stats_by_band, "fillable_share": fillable_share, "n": total}
 
 
-def _h4_real_ask_comparison(rows: "list[dict]", n_resamples: int = 2000) -> "dict | None":
-    """H4 Rule A ROI at the real ask vs. the displayed price, on the SAME
-    ``book_status='ok'`` subset (issue #1581 requirement A.3).
-
-    *rows* must already be restricted to the window since the first
-    snapshot carrying any book status (the caller's job -- this function
-    has no opinion on dates). Reuses
-    ``select_first_qualifying_entries``/``build_trade_rows``/
-    ``clustered_bootstrap`` from ``favourite_rule_eval`` unchanged: this
-    must score identically to the forward test itself, modulo the one
-    deliberate change (cost = real best ask, not the displayed price).
-    ``None`` when there are no Rule A entries at all in *rows*.
-    """
-    entries = _h4_select_first_qualifying_entries(rows)  # Rule A (hourly=False)
-    if not entries:
-        return None
-
-    row_by_key: "dict[tuple, dict]" = {}
-    for r in rows:
-        row_by_key[(r.get("ticker"), r.get("ts"))] = r
-
-    covered_entries: "list[dict]" = []
-    real_ask_entries: "list[dict]" = []
-    n_not_fillable = 0
-    n_known_status = 0
-    for e in entries:
-        src_row = row_by_key.get((e["ticker"], e["ts"]))
-        side = e["side"].lower()
-        status = src_row.get(f"{side}_book_status") if src_row else None
-        if status not in ("ok", "empty"):
-            continue  # error/missing -- unknown, excluded from the fillability read too
-        n_known_status += 1
-        if status == "empty":
-            n_not_fillable += 1
-            continue
-        best = _best_ask_price(src_row.get(f"{side}_ask_levels")) if src_row else None
-        if best is None:
-            n_not_fillable += 1
-            continue
-        best_cents = best * 100.0
-        if best_cents > _H4_ENTRY_HI_CENTS:  # >97c -- outside the rule's own band
-            n_not_fillable += 1
-        covered_entries.append(e)
-        real_ask_entries.append({**e, "ask_cents": best_cents})
-
-    tickers = {e["ticker"] for e in entries}
-    outcomes = _h4_load_outcomes(tickers)
-
-    displayed_rows = _h4_build_trade_rows(covered_entries, outcomes, fee_rate=_H4_DEFAULT_FEE_RATE)
-    real_rows = _h4_build_trade_rows(real_ask_entries, outcomes, fee_rate=_H4_DEFAULT_FEE_RATE)
-    boot_displayed = _h4_clustered_bootstrap(displayed_rows, n_resamples=n_resamples)
-    boot_real = _h4_clustered_bootstrap(real_rows, n_resamples=n_resamples)
-
-    return {
-        "n_entries": len(entries), "n_covered": len(covered_entries),
-        "displayed": boot_displayed, "real_ask": boot_real,
-        "n_not_fillable": n_not_fillable, "n_known_status": n_known_status,
-    }
+def _fmt_h4r_h5_verdict(label: str, result: dict) -> "list[str]":
+    """Render one H4-R/H5 rule's ``favourite_rule_eval.evaluate_h4r_h5()``
+    sub-result (``n``/``status``/``boot``) -- shared by H4-R primary, H4-R
+    secondary and H5 (issue #1584)."""
+    lines = [
+        f"    [{label}] n resolved: {result['n']} "
+        f"(toward {H4R_H5_CHECKPOINT_N}/{H4R_H5_FINAL_N})  status: {result['status']}"
+    ]
+    boot = result.get("boot")
+    if not boot or boot.get("mean_roi") is None:
+        lines.append(f"      [{label}] no resolved trades yet")
+        return lines
+    lines.append(
+        f"      [{label}] mean ROI {_fmt_roi_pct(boot['mean_roi'])}  "
+        f"95% CI [{_fmt_roi_pct(boot['ci_lo'])}, {_fmt_roi_pct(boot['ci_hi'])}]  "
+        f"p5 {_fmt_roi_pct(boot['p5'])}"
+    )
+    return lines
 
 
 def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
@@ -1390,51 +1346,42 @@ def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
             lines.append("    Fillable at displayed price: no ok-status observations yet")
         lines.append("")
 
-        # --- A.3 H4 Rule A at the real ask ----------------------------------
-        # Entries are selected over the FULL loaded window (rows_7d), not a
-        # window pre-truncated to "since the first book-bearing row" -- that
-        # would risk the #1572 bug (a ticker's TRUE first-qualifying poll
-        # sitting just before the truncation point, so a later poll gets
-        # mistaken for "first"). Instead, "since the first snapshot carrying
-        # book data" falls out naturally below: an entry whose true
-        # first-qualifying row predates book capture simply has no book
-        # status (`None`), and `_h4_real_ask_comparison` already treats that
-        # as "unknown" and excludes it.
-        has_any_book_status = any(
-            r.get("yes_book_status") is not None or r.get("no_book_status") is not None
-            for r in rows_7d
-        )
-        if not has_any_book_status:
-            lines.append(f"  H4 at real ask: n=0 (needs >= {REAL_ASK_FIRST_READ_N} for a read) "
-                         "-- no book data yet.")
-            lines.append("")
+        # --- A.3 H4-R / H5 (pre-registered #1545, since 2026-12-14T19:09Z) -
+        # issue #1584: replaces the #1582 "H4 at real ask" sub-block above.
+        # H4-R (taker at the real ask) and H5 (maker resting at the
+        # displayed price) are #1545's own "Amendment 2026-12-14T19:09:07Z"
+        # rules -- `evaluate_h4r_h5` owns its own full-population loader
+        # (population since T0_R, not this section's trailing 7 days) and
+        # scoring; this block only renders its result. A smaller
+        # `n_resamples` than the evaluator's own 10,000-at-seed-1545 default
+        # keeps this daily report cheap -- DISPLAY ONLY, a human verdict
+        # read must use the evaluator's own decision-grade bootstrap.
+        lines.append(f"  H4-R / H5 (pre-registered #1545, since {T0_R}):")
+        lines.append("    (display bootstrap: 2,000 resamples -- decision reads need "
+                      "the evaluator's own 10,000-resample run)")
+        h4r_h5 = _evaluate_h4r_h5(n_resamples=2000)
+        lines.extend(_fmt_h4r_h5_verdict("H4-R 80-97c (primary)", h4r_h5["h4r_primary"]))
+        lines.extend(_fmt_h4r_h5_verdict("H4-R 90-97c (secondary)", h4r_h5["h4r_secondary"]))
+        lines.extend(_fmt_h4r_h5_verdict("H5", h4r_h5["h5"]))
+        h5 = h4r_h5["h5"]
+        if h5.get("fill_rate") is not None:
+            lines.append(
+                f"      [H5] fill rate: {h5['fill_rate'] * 100:.0f}% "
+                f"(n={h5['n_trigger_ok']} triggered with ok book)"
+            )
         else:
-            cmp_result = _h4_real_ask_comparison(rows_7d)
-            if cmp_result is None or not cmp_result["n_covered"]:
-                lines.append(f"  H4 at real ask: n=0 (needs >= {REAL_ASK_FIRST_READ_N} for a read)")
-                lines.append("")
-            else:
-                n = cmp_result["real_ask"]["n"]
-                lines.append(f"  H4 at real ask: n={n} (needs >= {REAL_ASK_FIRST_READ_N} for a read)")
-                lines.append(
-                    f"    Displayed price: mean ROI {_fmt_roi_pct(cmp_result['displayed']['mean_roi'])}  "
-                    f"95% CI [{_fmt_roi_pct(cmp_result['displayed']['ci_lo'])}, "
-                    f"{_fmt_roi_pct(cmp_result['displayed']['ci_hi'])}]  "
-                    f"p5 {_fmt_roi_pct(cmp_result['displayed']['p5'])}"
-                )
-                lines.append(
-                    f"    Real ask:        mean ROI {_fmt_roi_pct(cmp_result['real_ask']['mean_roi'])}  "
-                    f"95% CI [{_fmt_roi_pct(cmp_result['real_ask']['ci_lo'])}, "
-                    f"{_fmt_roi_pct(cmp_result['real_ask']['ci_hi'])}]  "
-                    f"p5 {_fmt_roi_pct(cmp_result['real_ask']['p5'])}"
-                )
-                if cmp_result["n_known_status"]:
-                    nf, nk = cmp_result["n_not_fillable"], cmp_result["n_known_status"]
-                    lines.append(
-                        f"    Not fillable (ask >{_H4_ENTRY_HI_CENTS}c or empty book): "
-                        f"{nf}/{nk} ({nf / nk * 100:.0f}%) of entries with a known book status"
-                    )
-                lines.append("")
+            lines.append("      [H5] fill rate: n/a (no triggers with ok book yet)")
+        wf = (f"{h5['win_rate_filled'] * 100:.0f}% (n={h5['n_filled_known']})"
+              if h5.get("win_rate_filled") is not None else "n/a")
+        wu = (f"{h5['win_rate_unfilled'] * 100:.0f}% (n={h5['n_unfilled_known']})"
+              if h5.get("win_rate_unfilled") is not None else "n/a")
+        lines.append(f"      [H5] win rate filled vs unfilled (adverse selection): {wf} vs {wu}")
+        if h5.get("roi_at_displayed") is not None:
+            lines.append(
+                f"      [H5] ROI of filled entries at displayed price: "
+                f"{_fmt_roi_pct(h5['roi_at_displayed'])}"
+            )
+        lines.append("")
     except Exception:
         log.exception("Real order book section failed")
         lines.append("  (unavailable -- query error)")
