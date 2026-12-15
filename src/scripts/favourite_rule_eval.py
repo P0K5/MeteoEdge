@@ -853,10 +853,20 @@ def _h4r_h5_best_ask_price(levels: "list | None") -> "float | None":
 
 def load_h4r_h5_snapshots(
     since: str = T0_R, until: "str | None" = None, base: Path = SNAPSHOTS_JSONL,
+    lookback_days: int = 0,
 ) -> "list[dict]":
     """Stream ``direction='high'`` snapshot rows with ``ts`` in
-    ``[since, until)``, projected to ``_H4R_H5_FIELDS_NEEDED`` plus each
-    side's best real ask price (dollars).
+    ``[actual_since, until)``, projected to ``_H4R_H5_FIELDS_NEEDED`` plus
+    each side's best real ask price (dollars).
+
+    When *lookback_days* > 0, ``actual_since`` = *since* - *lookback_days*
+    -- the same #1572 fix ``load_snapshots`` already applies: a market's
+    TRUE first-qualifying poll can sit just before *since*, so callers must
+    load a lookback window and find each ticker's real first-qualifying
+    poll over the FULL loaded stream, then separately filter entries to
+    keep only those whose first-qualifying ``ts`` is at/after *since*
+    (``_filter_entries_since_boundary``) -- never truncate the LOAD window
+    to *since* itself, which would silently mistake a later poll for "first".
 
     Same file-level date-pruned read as ``load_snapshots`` (see that
     function's docstring for why decompressing/parsing every rotated file on
@@ -866,6 +876,8 @@ def load_h4r_h5_snapshots(
     snapshot row.
     """
     since_dt = _parse_ts(since)
+    if lookback_days > 0 and since_dt is not None:
+        since_dt = since_dt - timedelta(days=lookback_days)
     until_dt = _parse_ts(until) if until else None
     since_date = since_dt.date() if since_dt is not None else None
     until_date = until_dt.date() if until_dt is not None else None
@@ -1155,13 +1167,25 @@ def evaluate_h4r_h5(
     """Load -> trigger (Rule A, reused) -> score H4-R (primary 80-97c,
     secondary 90-97c) and H5 -> verdict each, per the amendment.
 
+    Loads a 7-day LOOKBACK before *since* (same fix as #1572/PR #1573 for
+    H4 itself): a market's TRUE first-qualifying poll can sit just before
+    *since*, so entries are selected over the FULL loaded stream first,
+    then filtered (``_filter_entries_since_boundary``) to keep only those
+    whose first-qualifying ``ts`` is at/after *since* -- never the other
+    way round, which would let a later poll get mistaken for "first" just
+    because an earlier qualifying one fell outside a *since*-truncated
+    load window. H5's later-row fill scan (``rows_by_ticker``) is built
+    from the full lookback-inclusive stream too, though it only ever
+    looks FORWARD from a (now-filtered, so already >= *since*) trigger.
+
     Returns ``{"since", "until", "h4r_primary", "h4r_secondary", "h5"}``.
     ``h4r_primary``/``h4r_secondary`` add ``n_not_fillable``/``n_entries``
     to ``h4r_h5_verdict``'s own dict; ``h5`` adds ``score_h5_entries``'s
     diagnostics (fill rate, win rate filled/unfilled, ROI at displayed).
     """
-    rows = load_h4r_h5_snapshots(since=since, until=until, base=snapshot_base)
+    rows = load_h4r_h5_snapshots(since=since, until=until, base=snapshot_base, lookback_days=7)
     entries = select_first_qualifying_entries(rows)  # Rule A trigger, 80-97c
+    entries = _filter_entries_since_boundary(entries, since)
 
     row_by_key: "dict[tuple, dict]" = {(r.get("ticker"), r.get("ts")): r for r in rows}
     rows_by_ticker: "dict[str, list[dict]]" = defaultdict(list)

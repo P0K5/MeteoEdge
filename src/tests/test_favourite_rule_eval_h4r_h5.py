@@ -118,6 +118,27 @@ class TestLoadH4rH5Snapshots:
         rows = load_h4r_h5_snapshots(base=base)  # default since=T0_R (19:09:07Z)
         assert [r["ticker"] for r in rows] == ["AFTER"]
 
+    def test_lookback_days_loads_rows_before_since(self, tmp_path):
+        """issue #1572-style fix: a 7-day lookback must load rows BEFORE
+        *since* too, so callers can find a ticker's TRUE first-qualifying
+        poll before filtering entries down to the evaluation population."""
+        base = tmp_path / "snapshots.jsonl"
+        rows_in = [
+            {"ts": "2026-12-10T00:00:00+00:00", "direction": "high", "ticker": "LOOKBACK"},
+            {"ts": "2026-12-14T20:00:00+00:00", "direction": "high", "ticker": "IN_WINDOW"},
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows_in) + "\n", encoding="utf-8")
+        rows = load_h4r_h5_snapshots(
+            since="2026-12-14T00:00:00+00:00", base=base, lookback_days=7,
+        )
+        assert {r["ticker"] for r in rows} == {"LOOKBACK", "IN_WINDOW"}
+
+        # without the lookback, the earlier row is excluded as before
+        rows_no_lookback = load_h4r_h5_snapshots(
+            since="2026-12-14T00:00:00+00:00", base=base,
+        )
+        assert {r["ticker"] for r in rows_no_lookback} == {"IN_WINDOW"}
+
     def test_reads_gzipped_rotated_file(self, tmp_path):
         base = tmp_path / "snapshots.jsonl"
         dated = tmp_path / "snapshots.2026-12-14.jsonl.gz"
@@ -423,3 +444,61 @@ class TestEvaluateH4rH5EndToEnd:
         assert result["h4r_primary"]["n"] == 2       # A and B both fillable
         assert result["h4r_secondary"]["n"] == 1      # only B is in the 90-97c band
         assert result["h5"]["n"] >= 0                 # both triggers' displayed ask > real best ask
+
+
+# ---------------------------------------------------------------------------
+# PM review fix: #1572-style lookback so a ticker's TRUE first-qualifying
+# poll -- even if it sits just before T0_R -- is never mistaken as
+# first-qualifying AFTER T0_R just because the load window started at T0_R.
+# ---------------------------------------------------------------------------
+
+class TestLookbackExcludesTrueFirstQualifyingBeforeSince:
+    def test_requalifying_ticker_excluded_new_ticker_included(self, tmp_path, monkeypatch):
+        base = tmp_path / "snapshots.jsonl"
+        rows = [
+            # EARLY_THEN_LATE's TRUE first-qualifying poll is T0_R - 1h --
+            # must be excluded from both H4-R and H5 even though it is
+            # ALSO polled again (still qualifying) at T0_R + 1h.
+            {"ts": "2026-12-14T18:09:07+00:00", "direction": "high",
+             "ticker": "EARLY_THEN_LATE", "station": "KORD", "date": "2026-12-14",
+             "yes_ask": 15, "no_ask": 85, "no_book_status": "ok",
+             "no_ask_levels": [{"price": 0.85, "size": 5}], "minutes_to_settlement": 600},
+            {"ts": "2026-12-14T20:09:07+00:00", "direction": "high",
+             "ticker": "EARLY_THEN_LATE", "station": "KORD", "date": "2026-12-14",
+             "yes_ask": 15, "no_ask": 85, "no_book_status": "ok",
+             "no_ask_levels": [{"price": 0.85, "size": 5}], "minutes_to_settlement": 500},
+            # LATE_ONLY's first (and only) qualifying poll is T0_R + 1h -- included.
+            {"ts": "2026-12-14T20:09:07+00:00", "direction": "high",
+             "ticker": "LATE_ONLY", "station": "KSEA", "date": "2026-12-14",
+             "yes_ask": 8, "no_ask": 85, "no_book_status": "ok",
+             "no_ask_levels": [{"price": 0.85, "size": 5}], "minutes_to_settlement": 500},
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "src.scripts.favourite_rule_eval.load_outcomes",
+            lambda tickers, db_path=None, gamma_cache_path=None: {t: False for t in tickers},
+        )
+
+        result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)  # default since=T0_R
+
+        assert result["h4r_primary"]["n_entries"] == 1   # only LATE_ONLY -- not 2
+        assert result["h4r_primary"]["n"] == 1
+        # the real ask (0.85) equals the displayed 85c exactly -> immediate H5 fill
+        assert result["h5"]["n"] == 1
+
+    def test_ticker_qualifying_only_before_since_contributes_nothing(self, tmp_path, monkeypatch):
+        base = tmp_path / "snapshots.jsonl"
+        rows = [
+            {"ts": "2026-12-14T18:09:07+00:00", "direction": "high", "ticker": "ONLY_EARLY",
+             "station": "KORD", "date": "2026-12-14", "yes_ask": 15, "no_ask": 85,
+             "no_book_status": "ok", "no_ask_levels": [{"price": 0.85, "size": 5}],
+             "minutes_to_settlement": 600},
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "src.scripts.favourite_rule_eval.load_outcomes",
+            lambda tickers, db_path=None, gamma_cache_path=None: {"ONLY_EARLY": False},
+        )
+        result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
+        assert result["h4r_primary"]["n_entries"] == 0
+        assert result["h5"]["n"] == 0
