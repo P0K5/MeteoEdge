@@ -38,6 +38,10 @@ scipy>=1.10.0  # EMOS calibration optimisation (scipy.optimize.minimize)
 herbie-data>=2024.3.0
 # cfgrib: read GRIB2 slices into xarray/numpy after herbie fetches them
 cfgrib>=0.9.10
+# eccodes: already a transitive dep of cfgrib; icon.py (#1588) imports it
+# directly to read ICON-EU's unstructured native grid, which cfgrib/xarray
+# cannot resolve coordinates for
+eccodes>=2.0.0
 # s3fs: required by herbie for S3/IDX access
 s3fs
 
