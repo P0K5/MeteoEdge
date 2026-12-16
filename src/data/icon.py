@@ -5,27 +5,40 @@ Wetterdienst) for forecast hours 1 through 24.  ICON-EU only covers Europe;
 stations outside the approximate bounding box (lat 29–72, lon -25 to 45)
 return an empty list immediately without any network calls.
 
-All GRIB2 I/O is delegated to :mod:`src.data.grib_cache`; this module
-downloads bzip2-compressed GRIB2 files directly from DWD opendata via httpx
-and decompresses them before handing off to grib_cache for parsing.
+DWD opendata ``v1`` layout (migrated 2026-12, #1588 — the old
+``/weather/nwp/icon-eu/grib/...`` tree now 404s):
 
-DWD HTTP endpoint:
-  https://opendata.dwd.de/weather/nwp/icon-eu/grib/{HH}/{var}/
-  where HH = 00/06/12/18, var = t_2m
+  https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p/{VAR}/r/{RUN}/s/{STEP}.grib2
+  where VAR  = T_2M (also used: CLAT, CLON — see grid note below)
+        RUN  = ISO run timestamp with a URL-encoded colon, e.g. "2026-12-16T09%3A00"
+        STEP = ISO-8601-style duration, e.g. "PT001H00M" (fxx=1)
 
-File naming pattern:
-  icon-eu_europe_regular-lat-lon_single-level_YYYYMMDDCC_FFF_T_2M.grib2.bz2
+Files are plain (uncompressed) GRIB2 — unlike the old tree, no bz2 step is
+needed.  ICON-EU cycles now publish every 3h (00/03/06/09/12/15/18/21 UTC);
+the main synoptic runs (00/06/12/18) reach F120, the intermediate runs
+(03/09/15/21) reach only ~F051 — both comfortably cover the F01–F24 window
+this module fetches.
 
-ICON-EU cycles: 00/06/12/18 UTC (4x daily, matching NBM cadence).
+Grid note (verified against a live file on 2026-12-16, see #1588): the v1
+tree serves T_2M on ICON's **native unstructured triangular grid**
+(``gridType == 'unstructured_grid'``, ~768k cells for the EU domain), not the
+old regridded regular-lat-lon product. ecCodes/cfgrib cannot derive
+per-point lat/lon for this grid type, so :func:`grib_cache._read_grib_nearest`
+(which assumes a regular or curvilinear lat/lon grid) does not work here.
+DWD separately publishes the per-cell centre coordinates as the ``CLAT``/
+``CLON`` fields at step ``PT000H00M`` of every run, in the same cell order as
+every other field for that run. This module fetches/caches CLAT/CLON once per
+cycle and reads ecCodes value arrays directly (bypassing grib_cache) to do
+the nearest-cell lookup itself.
 """
 
 from __future__ import annotations
 
-import bz2
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
 from src.data.hrrr import HourlyTemp
 
@@ -43,11 +56,15 @@ _EU_LON_MAX = 45.0
 # Forecast hours to fetch (F01 … F24)
 _FORECAST_HOURS = list(range(1, 25))
 
-# Cycle cadence
-_ICON_CYCLE_STEP_H = 6
-_ICON_MAX_LOOKBACK_CYCLES = 4  # look back up to 24 hours
+# Cycle cadence — v1 layout publishes every 3h (00/03/06/09/12/15/18/21 UTC)
+_ICON_CYCLE_STEP_H = 3
+_ICON_MAX_LOOKBACK_CYCLES = 8  # look back up to 24 hours
 
-_DWD_BASE = "https://opendata.dwd.de/weather/nwp/icon-eu/grib"
+_DWD_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
+
+# Step segment used to resolve/fetch the grid-coordinate fields (invariant
+# per run, published once at the analysis step).
+_GRID_STEP_FXX = 0
 
 
 # ---------------------------------------------------------------------------
@@ -67,31 +84,36 @@ def _kelvin_to_fahrenheit(kelvin: float) -> float:
 
 
 def _floor_to_icon_cycle(dt: datetime) -> datetime:
-    """Return dt floored to the nearest past ICON-EU cycle (00/06/12/18 UTC)."""
+    """Return dt floored to the nearest past ICON-EU cycle (3-hourly)."""
     hour = (dt.hour // _ICON_CYCLE_STEP_H) * _ICON_CYCLE_STEP_H
     return dt.replace(hour=hour, minute=0, second=0, microsecond=0)
 
 
-def _dwd_filename(cycle_dt: datetime, fxx: int) -> str:
-    """Build the DWD ICON-EU filename for a given cycle and forecast hour."""
-    date_str = cycle_dt.strftime("%Y%m%d")
-    cc = f"{cycle_dt.hour:02d}"
-    fff = f"{fxx:03d}"
-    return f"icon-eu_europe_regular-lat-lon_single-level_{date_str}{cc}_{fff}_T_2M.grib2.bz2"
+def _dwd_run_segment(cycle_dt: datetime) -> str:
+    """Build the URL-encoded ISO run segment the v1 tree expects.
+
+    e.g. cycle_dt = 2026-12-16 09:00 -> "2026-12-16T09%3A00"
+    """
+    return quote(cycle_dt.strftime("%Y-%m-%dT%H:00"), safe="")
 
 
-def _dwd_url(cycle_dt: datetime, fxx: int) -> str:
-    hh = f"{cycle_dt.hour:02d}"
-    filename = _dwd_filename(cycle_dt, fxx)
-    return f"{_DWD_BASE}/{hh}/t_2m/{filename}"
+def _dwd_step_segment(fxx: int) -> str:
+    """Build the ISO-8601-duration-style step segment, e.g. fxx=1 -> "PT001H00M"."""
+    return f"PT{fxx:03d}H00M"
+
+
+def _dwd_url(cycle_dt: datetime, fxx: int, var: str = "T_2M") -> str:
+    run = _dwd_run_segment(cycle_dt)
+    step = _dwd_step_segment(fxx)
+    return f"{_DWD_BASE}/{var}/r/{run}/s/{step}.grib2"
 
 
 def _resolve_icon_cycle() -> Optional[datetime]:
     """Return the most recent available ICON-EU cycle datetime (UTC).
 
-    Steps back in 6-hour increments up to _ICON_MAX_LOOKBACK_CYCLES times,
-    issuing an HTTP HEAD request for the F001 file of each candidate cycle
-    to confirm the cycle is published on DWD opendata.
+    Steps back in 3-hour increments up to _ICON_MAX_LOOKBACK_CYCLES times,
+    issuing an HTTP HEAD request for the F001 T_2M file of each candidate
+    cycle to confirm the cycle is published on DWD opendata.
 
     Returns:
         UTC datetime (tz-naive) of the latest available cycle, or None.
@@ -128,23 +150,25 @@ def _fetch_icon_grib(
     fxx: int,
     cache_dir: Path,
     ttl_hours: float,
+    var: str = "T_2M",
 ) -> Optional[Path]:
-    """Download and decompress a single ICON-EU GRIB2 slice, with caching.
+    """Download a single ICON-EU GRIB2 slice, with caching.
 
-    Downloads the bzip2-compressed file from DWD opendata, decompresses it,
-    and writes the raw GRIB2 to cache_dir.  Returns the path on success.
+    The v1 layout serves plain (uncompressed) GRIB2 — no bz2 step needed,
+    unlike the pre-#1588 layout. Writes the raw GRIB2 to cache_dir and
+    returns the path on success.
     """
     from src.data.grib_cache import _cache_key, _cache_path, _is_cache_valid
 
-    key = _cache_key("icon", "ICON_T2M", cycle_dt, fxx)
+    key = _cache_key("icon", f"ICON_{var}", cycle_dt, fxx)
     path = _cache_path(cache_dir, key)
 
     if _is_cache_valid(path, ttl_hours):
         log.debug("[icon] cache hit: %s", key)
         return path
 
-    url = _dwd_url(cycle_dt, fxx)
-    log.info("[icon] fetching fxx=%03d from %s", fxx, url)
+    url = _dwd_url(cycle_dt, fxx, var=var)
+    log.info("[icon] fetching %s fxx=%03d from %s", var, fxx, url)
 
     try:
         import httpx  # type: ignore[import]
@@ -156,15 +180,65 @@ def _fetch_icon_grib(
         with httpx.Client(timeout=60, follow_redirects=True) as client:
             resp = client.get(url)
             resp.raise_for_status()
-            raw_bz2 = resp.content
-            grib_bytes = bz2.decompress(raw_bz2)
+            grib_bytes = resp.content
         path.write_bytes(grib_bytes)
-        log.info("[icon] cached fxx=%03d → %s (%d bytes)", fxx, path, len(grib_bytes))
+        log.info("[icon] cached %s fxx=%03d → %s (%d bytes)", var, fxx, path, len(grib_bytes))
         return path
     except Exception as exc:
-        log.warning("[icon] fetch failed fxx=%03d: %s", fxx, exc)
+        log.warning("[icon] fetch failed %s fxx=%03d: %s", var, fxx, exc)
         path.unlink(missing_ok=True)
         return None
+
+
+def _read_icon_value_array(path: Path):
+    """Return the raw ecCodes value array for the first GRIB2 message in *path*.
+
+    Used instead of grib_cache's cfgrib/xarray-based reader because the v1
+    ICON-EU layout is on an unstructured native grid that cfgrib cannot
+    resolve coordinates for (see module docstring). Every field for a given
+    cycle shares the same cell ordering, so a value array here lines up
+    index-for-index with the CLAT/CLON arrays from :func:`_resolve_icon_grid_index`.
+    """
+    import eccodes  # type: ignore[import]
+    import numpy as np  # type: ignore[import]
+
+    with open(path, "rb") as f:
+        gid = eccodes.codes_grib_new_from_file(f)
+        if gid is None:
+            return None
+        try:
+            return np.asarray(eccodes.codes_get_values(gid))
+        finally:
+            eccodes.codes_release(gid)
+
+
+def _resolve_icon_grid_index(
+    cycle_dt: datetime,
+    lat: float,
+    lon: float,
+    cache_dir: Path,
+    ttl_hours: float,
+) -> Optional[int]:
+    """Fetch/cache CLAT+CLON for *cycle_dt* and return the nearest cell index to (lat, lon).
+
+    Returns None if either coordinate file can't be fetched or parsed.
+    """
+    import numpy as np  # type: ignore[import]
+
+    clat_path = _fetch_icon_grib(cycle_dt, _GRID_STEP_FXX, cache_dir, ttl_hours, var="CLAT")
+    clon_path = _fetch_icon_grib(cycle_dt, _GRID_STEP_FXX, cache_dir, ttl_hours, var="CLON")
+    if clat_path is None or clon_path is None:
+        log.warning("[icon] could not fetch grid coordinates (CLAT/CLON) for cycle %s", cycle_dt)
+        return None
+
+    clat = _read_icon_value_array(clat_path)
+    clon = _read_icon_value_array(clon_path)
+    if clat is None or clon is None or len(clat) == 0 or len(clat) != len(clon):
+        log.warning("[icon] invalid grid coordinates for cycle %s", cycle_dt)
+        return None
+
+    dist = (clat - lat) ** 2 + (clon - lon) ** 2
+    return int(np.argmin(dist))
 
 
 # ---------------------------------------------------------------------------
@@ -178,10 +252,11 @@ def fetch_icon_hourly(
 ) -> list[HourlyTemp]:
     """Fetch ICON-EU hourly 2-m temperature forecasts for the next 24 forecast hours.
 
-    Resolves the latest available ICON-EU cycle (00/06/12/18 UTC) via HTTP HEAD
-    against DWD opendata, then downloads bzip2-compressed GRIB2 files for
-    forecast hours F01 through F24, decompresses them, and extracts the
-    nearest-neighbour temperature value at (lat, lon).
+    Resolves the latest available ICON-EU cycle (3-hourly) via HTTP HEAD
+    against DWD opendata's v1 tree, resolves the nearest native-grid cell to
+    (lat, lon) via the cycle's CLAT/CLON fields, then downloads plain GRIB2
+    files for forecast hours F01 through F24 and reads the temperature at
+    that cell index.
 
     Args:
         lat:     Latitude (WGS-84).
@@ -191,7 +266,8 @@ def fetch_icon_hourly(
     Returns:
         List of :class:`~src.data.hrrr.HourlyTemp` instances (F01 … F24), or
         an empty list if the station is outside the ICON-EU domain, no cycle
-        is currently available, or all forecast-hour fetches fail.
+        is currently available, grid coordinates can't be resolved, or all
+        forecast-hour fetches fail.
     """
     label = station or f"({lat:.4f},{lon:.4f})"
 
@@ -202,7 +278,7 @@ def fetch_icon_hourly(
         )
         return []
 
-    from src.data.grib_cache import _get_cache_dir, _get_cache_ttl_hours, _read_grib_nearest
+    from src.data.grib_cache import _get_cache_dir, _get_cache_ttl_hours
 
     cycle_dt = _resolve_icon_cycle()
     if cycle_dt is None:
@@ -214,16 +290,22 @@ def fetch_icon_hourly(
     ttl_hours = _get_cache_ttl_hours()
     cache_dir = _get_cache_dir()
 
+    grid_idx = _resolve_icon_grid_index(cycle_dt, lat, lon, cache_dir, ttl_hours)
+    if grid_idx is None:
+        log.warning("[icon] no grid index resolved for %s — skipping cycle %s", label, cycle_dt)
+        return []
+
     results: list[HourlyTemp] = []
     for fxx in _FORECAST_HOURS:
         path = _fetch_icon_grib(cycle_dt, fxx, cache_dir, ttl_hours)
         if path is None:
             log.debug("[icon] fxx=%03d unavailable for %s", fxx, label)
             continue
-        kelvin = _read_grib_nearest(path, lat, lon)
-        if kelvin is None:
+        values = _read_icon_value_array(path)
+        if values is None or grid_idx >= len(values):
             log.debug("[icon] fxx=%03d read returned None for %s", fxx, label)
             continue
+        kelvin = float(values[grid_idx])
         temp_f = _kelvin_to_fahrenheit(kelvin)
         valid_time = cycle_dt + timedelta(hours=fxx)
         results.append(HourlyTemp(ts_utc=valid_time, temp_f=temp_f))
