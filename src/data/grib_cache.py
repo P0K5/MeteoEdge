@@ -74,6 +74,20 @@ SUPPORTED_VARS = {
 }
 
 # ---------------------------------------------------------------------------
+# Herbie source priority (issue #1587)
+# ---------------------------------------------------------------------------
+#
+# herbie's default template order tries every source for a candidate cycle:
+# aws, nomads, google, azure. ``azure`` is Microsoft's Planetary Computer SAS
+# endpoint, which has been returning 403 Forbidden since 2026-12-15 (429 Too
+# Many Requests before that) and can never succeed — but herbie still pays
+# its ~6 s round trip on every probe of every non-published cycle hour.
+# Passing an explicit priority without "azure" removes that dead weight.
+# Defined once here; reused by src/data/nbm.py, which constructs Herbie
+# directly instead of going through this module.
+HERBIE_SOURCE_PRIORITY = ["aws", "nomads", "google"]
+
+# ---------------------------------------------------------------------------
 # Cache key & file helpers
 # ---------------------------------------------------------------------------
 
@@ -182,6 +196,7 @@ def _fetch_grib_slice(
             save_dir=str(cache_dir),
             overwrite=False,
             verbose=False,
+            priority=HERBIE_SOURCE_PRIORITY,
         )
         # herbie_member overrides member for the Herbie constructor when provided
         # (e.g. GEFS requires int members in herbie 2025.12.0).
@@ -209,18 +224,49 @@ def _fetch_grib_slice(
 # Model cycle resolution — latest available with fallback
 # ---------------------------------------------------------------------------
 
+# Issue #1587: GEFS only publishes at 00/06/12/18Z, but the resolver used to
+# step back one hour at a time regardless of model, so at e.g. 12:40 UTC it
+# probed 12, 11, 10, 09, 08, 07Z (each a guaranteed miss, and each paying for
+# a dead azure retry) before finally reaching the real 06Z cycle. Stepping by
+# the model's actual cadence skips straight from 12Z to 06Z. Any model not
+# listed here keeps the original hourly cadence (HRRR and friends).
+_CYCLE_STEP_HOURS = {"gefs": 6}
+_DEFAULT_CYCLE_STEP_HOURS = 1
+
+# Issue #1587: resolving the same (model, fxx) once per station (30 stations
+# x 2 leads ~= 60x redundant Herbie probing per run) instead of once per
+# capture run. Keyed on the aligned cycle hour so a new hour (or a fresh
+# process) naturally invalidates it; cleared between tests by the
+# `_reset_grib_cycle_cache` fixture in src/tests/conftest.py.
+_CYCLE_CACHE: dict = {}
+
+
+def _clear_cycle_cache() -> None:
+    """Clear the per-process cycle-resolution cache (test hook, issue #1587)."""
+    _CYCLE_CACHE.clear()
+
+
 def _resolve_latest_cycle(model: str, fxx: int = 0):
     """Return the most recent available model cycle datetime (UTC).
 
-    Tries the current UTC hour, then steps back in 1-hour increments up to
-    MAX_LOOKBACK_HOURS to find a cycle whose H.grib is not None (i.e. the
-    GRIB file is published on S3).  Using H.grib instead of H.idx catches
-    the herbie 2025.12.0 behaviour where .idx returns None (rather than
-    raising) for an unpublished cycle.
+    Tries the current cycle hour, then steps back by the model's cycle
+    cadence (see ``_CYCLE_STEP_HOURS``) up to MAX_LOOKBACK_HOURS to find a
+    cycle whose H.grib is not None (i.e. the GRIB file is published on S3).
+    Using H.grib instead of H.idx catches the herbie 2025.12.0 behaviour
+    where .idx returns None (rather than raising) for an unpublished cycle.
 
     GEFS publishes at 6-hour cadence with 4–6h latency, so its look-back
     window is widened to 24 h so that non-cycle hours (where grib=None) and
-    publication lag are both crossed naturally.
+    publication lag are both crossed naturally; it is also probed in 6-hour
+    steps (not hourly) since every other hour cannot possibly be a cycle.
+
+    A successful resolution is cached per (model, fxx, aligned cycle hour)
+    within this process (issue #1587) so a capture run resolves each
+    (model, fxx) at most once rather than once per station. A failure
+    (no cycle found) is deliberately NOT cached: today, every station
+    retries resolution independently, so a transient outage (e.g. a host
+    DNS failure) only costs that one probe; caching None would instead
+    disable the model for every remaining station in the run.
 
     Args:
         model: herbie model name (e.g. "hrrr", "gefs").
@@ -231,39 +277,64 @@ def _resolve_latest_cycle(model: str, fxx: int = 0):
     """
     from datetime import datetime, timezone, timedelta
 
+    step_hours = _CYCLE_STEP_HOURS.get(model, _DEFAULT_CYCLE_STEP_HOURS)
     # GEFS cycles at 6 h with up to 6 h publication lag → need 24 h window.
     MAX_LOOKBACK_HOURS = 24 if model == "gefs" else 6
+
+    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    # Align the starting candidate to the model's cycle cadence so the first
+    # probe is itself a real cycle hour (e.g. 12Z, not 12:40's bare hour
+    # floor if that ever differed) — a no-op when step_hours == 1.
+    aligned_hour = (now_utc.hour // step_hours) * step_hours
+    now_utc = now_utc.replace(hour=aligned_hour)
+
+    cache_key = (model, fxx, now_utc)
+    if cache_key in _CYCLE_CACHE:
+        log.debug("[grib_cache] cycle cache hit for model=%s fxx=%d: %s",
+                  model, fxx, _CYCLE_CACHE[cache_key])
+        return _CYCLE_CACHE[cache_key]
 
     try:
         from herbie import Herbie  # type: ignore[import]
     except ImportError as exc:
         raise ImportError("herbie-data is required: pip install herbie-data") from exc
 
-    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     # GEFS requires an integer member kwarg in herbie 2025.12.0; without it,
     # constructing a GEFS Herbie raises AttributeError.
     extra_herbie_kwargs: dict = {}
     if model == "gefs":
         extra_herbie_kwargs["member"] = 0
-    for hours_back in range(MAX_LOOKBACK_HOURS + 1):
-        candidate = now_utc - timedelta(hours=hours_back)
+
+    result = None
+    num_steps = MAX_LOOKBACK_HOURS // step_hours
+    for step in range(num_steps + 1):
+        candidate = now_utc - timedelta(hours=step * step_hours)
         try:
             H = Herbie(
                 candidate.replace(tzinfo=None),
                 model=model,
                 fxx=fxx,
                 verbose=False,
+                priority=HERBIE_SOURCE_PRIORITY,
                 **extra_herbie_kwargs,
             )
             if H.grib is not None:
                 log.debug("[grib_cache] resolved cycle: %s", candidate)
-                return candidate.replace(tzinfo=None)
-            log.debug("[grib_cache] cycle %s grib=None (not yet published), stepping back", candidate)
+                result = candidate.replace(tzinfo=None)
+                break
+            log.debug("[grib_cache] cycle %s grib=None (not yet published), stepping back %dh",
+                      candidate, step_hours)
         except Exception:
-            log.debug("[grib_cache] cycle %s not yet available, stepping back", candidate)
+            log.debug("[grib_cache] cycle %s not yet available, stepping back %dh", candidate, step_hours)
 
-    log.warning("[grib_cache] no available cycle found for %s in last %dh", model, MAX_LOOKBACK_HOURS)
-    return None
+    if result is None:
+        log.warning("[grib_cache] no available cycle found for %s in last %dh", model, MAX_LOOKBACK_HOURS)
+        # Do not cache a failure: a transient outage must not disable this
+        # model for every remaining station in the run (issue #1587 review).
+        return None
+
+    _CYCLE_CACHE[cache_key] = result
+    return result
 
 
 # ---------------------------------------------------------------------------
