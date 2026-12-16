@@ -1386,10 +1386,14 @@ def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
                       "the evaluator's own 10,000-resample run)")
         h4r_h5 = _evaluate_h4r_h5(n_resamples=2000)
         lines.extend(_fmt_h4r_h5_verdict("H4-R 80-97c (primary)", h4r_h5["h4r_primary"]))
-        lines.extend(_fmt_h6w_verdict("80-97c", h4r_h5["h6w_h4r"]))
+        h6w_h4r = h4r_h5.get("h6w_h4r")
+        if h6w_h4r:
+            lines.extend(_fmt_h6w_verdict("80-97c", h6w_h4r))
         lines.extend(_fmt_h4r_h5_verdict("H4-R 90-97c (secondary)", h4r_h5["h4r_secondary"]))
         lines.extend(_fmt_h4r_h5_verdict("H5", h4r_h5["h5"]))
-        lines.extend(_fmt_h6w_verdict("H5", h4r_h5["h6w_h5"]))
+        h6w_h5 = h4r_h5.get("h6w_h5")
+        if h6w_h5:
+            lines.extend(_fmt_h6w_verdict("H5", h6w_h5))
         h5 = h4r_h5["h5"]
         if h5.get("fill_rate") is not None:
             lines.append(

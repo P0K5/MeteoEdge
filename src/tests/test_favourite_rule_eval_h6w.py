@@ -190,22 +190,40 @@ class TestH6WVerdict:
 
     def test_parent_continue_weighted_negative_p5_is_not_adopted(self):
         """Parent CONTINUE but weighted p5 ≤ 0 ⇒ 'not adopted'."""
+        # Deterministic fixture: all negative ROIs to guarantee p5 ≤ 0
         rows = []
         for i in range(1000):
-            # Mix to get low p5
-            roi = 0.10 if i < 50 else -0.01
             rows.append(
                 {
-                    "roi": roi,
+                    "roi": -0.02,  # All negative: mean and p5 will both be negative
                     "ts": f"2026-12-14T{20 + (i // 60):02d}:{i % 60:02d}:00+00:00",
                     "ask_cents": 85,
                     "cluster_key": ("KORD", f"2026-12-{14 + i // 500}"),
                 }
             )
         result = h6w_verdict(rows, parent_status="CONTINUE", n_resamples=200)
-        # With mostly negative ROIs, p5 should be ≤ 0
-        if result["boot"]["p5"] <= 0:
-            assert result["status"] == "not adopted"
+        # With all negative ROIs, p5 must be negative, mean must be negative
+        assert result["boot"]["mean_roi"] < 0
+        assert result["boot"]["p5"] < 0
+        assert result["status"] == "not adopted"
+
+    def test_unexpected_parent_status_at_n1000_raises_error(self):
+        """At n >= 1000, unexpected parent_status raises ValueError."""
+        rows = []
+        for i in range(1000):
+            rows.append(
+                {
+                    "roi": 0.05,
+                    "ts": f"2026-12-14T{20 + (i // 60):02d}:{i % 60:02d}:00+00:00",
+                    "ask_cents": 85,
+                    "cluster_key": ("KORD", f"2026-12-{14 + i // 500}"),
+                }
+            )
+        # At n=1000, parent_status must be DROP, ELIGIBLE, or CONTINUE
+        with pytest.raises(ValueError, match="parent_status must be"):
+            h6w_verdict(rows, parent_status="collecting", n_resamples=100)
+        with pytest.raises(ValueError, match="parent_status must be"):
+            h6w_verdict(rows, parent_status="first read (descriptive)", n_resamples=100)
 
 
 class TestWorstStationDayLoss:

@@ -1228,9 +1228,10 @@ def worst_station_day_loss_per_stake(
     normalizes by the mean weight across all scored rows. Returns the most
     negative value.
 
-    Per amendment: "worst single station-day loss per $1 of average stake" =
-    for each cluster, Σ(wᵢ·roiᵢ) / w̄, where w̄ = mean(w) over all scored
-    rows. When *row_weight_fn* is None (unweighted), all w=1.0, so w̄=1 and
+    Per #1545 H6-W amendment: "worst single station-day loss per $1 of average
+    stake" = for each cluster, Σ(wᵢ·roiᵢ) / w̄, where w̄ = mean(w) over all
+    scored rows (PM review: average stake = mean weight across all rows).
+    When *row_weight_fn* is None (unweighted), all w=1.0, so w̄=1 and
     the result is just Σ(roi) per cluster.
     """
     if not rows:
@@ -1292,6 +1293,7 @@ def h6w_verdict(
             "n_scored": 0,
             "boot": None,
             "worst_loss_per_stake": None,
+            "worst_loss_per_stake_flat": None,
         }
 
     rows_sorted = sorted(
@@ -1317,7 +1319,7 @@ def h6w_verdict(
     # At 1,000 and beyond: score only the first checkpoint/final rows
     scored_rows = rows_sorted[:H4R_H5_CHECKPOINT_N if n < H4R_H5_FINAL_N else H4R_H5_FINAL_N]
 
-    # If parent is DROP, H6-W must be DROP
+    # At n>=1000, parent_status must be DROP, ELIGIBLE, or CONTINUE
     if parent_status == "DROP":
         weighted_boot = clustered_bootstrap(
             scored_rows, n_resamples=n_resamples, seed=seed, row_weights=h6w_weight
@@ -1332,8 +1334,13 @@ def h6w_verdict(
             "worst_loss_per_stake": worst_loss,
             "worst_loss_per_stake_flat": flat_worst_loss,
         }
+    elif parent_status not in ("ELIGIBLE", "CONTINUE"):
+        raise ValueError(
+            f"At n={n} (>={H4R_H5_CHECKPOINT_N}), parent_status must be 'DROP', "
+            f"'ELIGIBLE', or 'CONTINUE', not {parent_status!r}"
+        )
 
-    # Parent is ELIGIBLE or CONTINUE
+    # Parent is ELIGIBLE or CONTINUE: apply weighted decision logic
     weighted_boot = clustered_bootstrap(
         scored_rows, n_resamples=n_resamples, seed=seed, row_weights=h6w_weight
     )
