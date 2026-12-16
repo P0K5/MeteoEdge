@@ -530,6 +530,7 @@ def build_trade_rows(
 
 def clustered_bootstrap(
     rows: "list[dict]", n_resamples: int = 10_000, seed: int = 1545,
+    row_weights: "callable[[dict], float] | None" = None,
 ) -> dict:
     """Mean ROI + a clustered-bootstrap 95% CI and 5th percentile.
 
@@ -538,29 +539,60 @@ def clustered_bootstrap(
     station-day are not independent draws. Returns
     ``{"n", "mean_roi", "ci_lo", "ci_hi", "p5"}``; all stats None when
     *rows* is empty.
-    """
-    rois = [r["roi"] for r in rows if r["roi"] is not None]
-    n = len(rois)
-    if n == 0:
-        return {"n": 0, "mean_roi": None, "ci_lo": None, "ci_hi": None, "p5": None}
-    mean_roi = sum(rois) / n
 
-    clusters: "dict[tuple, list[float]]" = defaultdict(list)
+    When *row_weights* is provided (default None), computes weighted mean
+    and bootstrap statistics using Σ(w·roi) / Σw instead of unweighted mean.
+    *row_weights* should be a callable that takes a row dict and returns its
+    weight (float). With uniform weights (all 1.0), results are identical to
+    the unweighted case (same seed). The AC requires: "With weights, the
+    point estimate and every resample's statistic are Σw·roi / Σw over the
+    rows in that sample" (issue #1545 amendment H6-W).
+    """
+    # Collect valid rows and their weights
+    valid_rows: "list[dict]" = []
+    weights_list: "list[float]" = []
     for r in rows:
         if r["roi"] is not None:
-            clusters[r["cluster_key"]].append(r["roi"])
+            valid_rows.append(r)
+            weights_list.append(row_weights(r) if row_weights else 1.0)
+
+    n = len(valid_rows)
+    if n == 0:
+        return {"n": 0, "mean_roi": None, "ci_lo": None, "ci_hi": None, "p5": None}
+
+    # Compute point estimate: weighted or unweighted mean
+    if row_weights:
+        mean_roi = sum(w * r["roi"] for w, r in zip(weights_list, valid_rows)) / sum(weights_list)
+    else:
+        mean_roi = sum(r["roi"] for r in valid_rows) / n
+
+    # Build clusters: map cluster_key to list of (roi, weight) tuples
+    clusters: "dict[tuple, list[tuple[float, float]]]" = defaultdict(list)
+    for w, r in zip(weights_list, valid_rows):
+        clusters[r["cluster_key"]].append((r["roi"], w))
+
     cluster_list = list(clusters.values())
     n_clusters = len(cluster_list)
     if n_clusters == 0:
         return {"n": n, "mean_roi": mean_roi, "ci_lo": None, "ci_hi": None, "p5": None}
 
+    # Bootstrap resamples
     rng = random.Random(seed)
     means = []
     for _ in range(n_resamples):
-        sample_rois: "list[float]" = []
+        # Resample clusters with replacement
+        sample_data: "list[tuple[float, float]]" = []
         for _ in range(n_clusters):
-            sample_rois.extend(cluster_list[rng.randrange(n_clusters)])
-        means.append(sum(sample_rois) / len(sample_rois) if sample_rois else 0.0)
+            sample_data.extend(cluster_list[rng.randrange(n_clusters)])
+
+        # Compute weighted or unweighted mean for this resample
+        if row_weights:
+            total_w_roi = sum(w * roi for roi, w in sample_data)
+            total_w = sum(w for _, w in sample_data)
+            means.append(total_w_roi / total_w if total_w > 0 else 0.0)
+        else:
+            means.append(sum(roi for roi, _ in sample_data) / len(sample_data) if sample_data else 0.0)
+
     means.sort()
     ci_lo = means[int(0.025 * n_resamples)]
     ci_hi = means[min(int(0.975 * n_resamples), n_resamples - 1)]
@@ -813,6 +845,14 @@ H4R_H5_FIRST_READ_N = 400
 H4R_H5_CHECKPOINT_N = 1000
 H4R_H5_FINAL_N = 2000
 
+#: H6-W stake weights by displayed price at trigger poll (integer cents).
+#: Issue #1545 amendment 2026-12-16T08:13:23Z: "Fixed weights, set by the
+#: displayed price at the trigger poll (integer cents; for H5 this equals the
+#: bid B)". Bands: 80–84c → 0.5, 85–89c → 1.0, 90–94c → 1.5, 95–97c → 2.0.
+#: "No re-tuning of the weights or bands. Any other weighting is a new
+#: registration."
+H6W_STAKE_WEIGHTS = ((80, 84, 0.5), (85, 89, 1.0), (90, 94, 1.5), (95, 97, 2.0))
+
 #: Fields ``load_h4r_h5_snapshots`` keeps per row (issue #1584's own list):
 #: ts/ticker/station/settlement-date, the displayed yes_ask/no_ask, each
 #: side's book status, and minutes_to_settlement (H5's resting-fill expiry
@@ -825,6 +865,27 @@ _H4R_H5_FIELDS_NEEDED = (
     "ticker", "station", "date", "ts", "yes_ask", "no_ask",
     "yes_book_status", "no_book_status", "minutes_to_settlement",
 )
+
+
+def h6w_weight(row_or_ask_cents: "int | dict") -> float:
+    """Return the H6-W stake weight for the given ask price in integer cents.
+
+    Accepts either an integer ask_cents value or a row dict (extracts
+    'ask_cents' key). Raises ValueError if ask_cents is outside [80, 97].
+    Issue #1545 amendment 2026-12-16T08:13:23Z specifies these bands:
+    - 80–84c → 0.5
+    - 85–89c → 1.0
+    - 90–94c → 1.5
+    - 95–97c → 2.0
+    """
+    if isinstance(row_or_ask_cents, dict):
+        ask_cents = row_or_ask_cents.get("ask_cents")
+    else:
+        ask_cents = row_or_ask_cents
+    for lo, hi, weight in H6W_STAKE_WEIGHTS:
+        if lo <= ask_cents <= hi:
+            return weight
+    raise ValueError(f"ask_cents {ask_cents} outside H6-W band [80, 97]")
 
 
 def _h4r_h5_best_ask_price(levels: "list | None") -> "float | None":
@@ -966,6 +1027,7 @@ def score_h4r_entries(
             continue
         rows.append({
             "ticker": e["ticker"], "ts": e["ts"], "won": won, "roi": roi,
+            "ask_cents": e["ask_cents"],  # displayed price at trigger, for H6-W weighting
             "displayed_ask_cents": e["ask_cents"], "real_ask_cents": best_cents,
             "cluster_key": (e["station"], e["date"]),
         })
@@ -1075,6 +1137,7 @@ def score_h5_entries(
             roi = ((1.0 if won else 0.0) - p) / p
             rows.append({
                 "ticker": e["ticker"], "ts": e["ts"], "won": won, "roi": roi,
+                "ask_cents": e["ask_cents"],  # displayed price at trigger, for H6-W weighting
                 "cluster_key": (e["station"], e["date"]),
             })
 
@@ -1155,6 +1218,137 @@ def h4r_h5_verdict(
     return {"n": n, "status": status, "n_scored": len(scored), "boot": boot}
 
 
+def worst_station_day_loss_per_stake(
+    rows: "list[dict]",
+    row_weight_fn: "callable[[dict], float] | None" = None,
+) -> "float | None":
+    """Compute worst single station-day loss per $1 of average stake (H6-W
+    diagnostic). Groups rows by cluster_key (station, settlement_date), sums
+    weighted loss in each group, and returns the maximum as a fraction of the
+    average stake in that group. Used for H6-W's tail diagnostic in both
+    weighted and flat-stake versions.
+
+    When *row_weight_fn* is provided, weights each loss; otherwise unweighted.
+    """
+    if not rows:
+        return None
+
+    clusters_loss: "dict[tuple, tuple[float, float]]" = defaultdict(lambda: (0.0, 0.0))
+    for r in rows:
+        if r["roi"] is None:
+            continue
+        w = row_weight_fn(r) if row_weight_fn else 1.0
+        cluster_key = r["cluster_key"]
+        loss = r["roi"]  # roi can be negative (loss)
+        total_w, total_loss = clusters_loss[cluster_key]
+        clusters_loss[cluster_key] = (total_w + w, total_loss + w * loss)
+
+    if not clusters_loss:
+        return None
+
+    # Find worst (most negative) loss per $1 of average stake
+    worst = None
+    for total_w, total_loss in clusters_loss.values():
+        if total_w > 0:
+            loss_per_stake = total_loss / total_w
+            if worst is None or loss_per_stake < worst:
+                worst = loss_per_stake
+    return worst
+
+
+def h6w_verdict(
+    rows: "list[dict]",
+    parent_status: str,
+    n_resamples: int = 10_000,
+    seed: int = 1545,
+) -> dict:
+    """H6-W verdict: a stake-weighted twin of h4r_h5_verdict, applied only to
+    the SAME first-N rows as the flat-stake parent (issue #1545 amendment H6-W).
+
+    Issue #1545 H6-W amendment specifies:
+    - Below 400: "collecting" (no stats).
+    - 400–999: descriptive only, no decision.
+    - At 1,000: IF parent is DROP → H6-W is DROP. Else IF weighted mean > 0
+      AND weighted p5 > 0 → "ELIGIBLE", else "not adopted".
+    - At 2,000: same logic as 1,000; "not adopted" becomes a permanent no.
+    - If parent is CONTINUE at any checkpoint, so is H6-W (keeping the same
+      first-N scoring).
+
+    Returns dict with keys: ``n``, ``status``, ``n_scored``, ``boot``, and
+    ``worst_loss_per_stake`` (the tail diagnostic).
+    """
+    n = len(rows)
+    if n < H4R_H5_FIRST_READ_N:
+        return {
+            "n": n,
+            "status": "collecting",
+            "n_scored": 0,
+            "boot": None,
+            "worst_loss_per_stake": None,
+        }
+
+    rows_sorted = sorted(
+        rows, key=lambda r: _parse_ts(r["ts"]) or datetime.min.replace(tzinfo=timezone.utc)
+    )
+
+    if n < H4R_H5_CHECKPOINT_N:
+        # Descriptive only: score all rows so far
+        weighted_boot = clustered_bootstrap(
+            rows_sorted, n_resamples=n_resamples, seed=seed, row_weights=h6w_weight
+        )
+        worst_loss = worst_station_day_loss_per_stake(rows_sorted, row_weight_fn=h6w_weight)
+        flat_worst_loss = worst_station_day_loss_per_stake(rows_sorted, row_weight_fn=None)
+        return {
+            "n": n,
+            "status": "first read (descriptive)",
+            "n_scored": n,
+            "boot": weighted_boot,
+            "worst_loss_per_stake": worst_loss,
+            "worst_loss_per_stake_flat": flat_worst_loss,
+        }
+
+    # At 1,000 and beyond: score only the first checkpoint/final rows
+    scored_rows = rows_sorted[:H4R_H5_CHECKPOINT_N if n < H4R_H5_FINAL_N else H4R_H5_FINAL_N]
+
+    # If parent is DROP, H6-W must be DROP
+    if parent_status == "DROP":
+        weighted_boot = clustered_bootstrap(
+            scored_rows, n_resamples=n_resamples, seed=seed, row_weights=h6w_weight
+        )
+        worst_loss = worst_station_day_loss_per_stake(scored_rows, row_weight_fn=h6w_weight)
+        flat_worst_loss = worst_station_day_loss_per_stake(scored_rows, row_weight_fn=None)
+        return {
+            "n": n,
+            "status": "DROP",
+            "n_scored": len(scored_rows),
+            "boot": weighted_boot,
+            "worst_loss_per_stake": worst_loss,
+            "worst_loss_per_stake_flat": flat_worst_loss,
+        }
+
+    # Parent is ELIGIBLE or CONTINUE
+    weighted_boot = clustered_bootstrap(
+        scored_rows, n_resamples=n_resamples, seed=seed, row_weights=h6w_weight
+    )
+    if weighted_boot["mean_roi"] is None:
+        status = "not adopted"
+    elif weighted_boot["mean_roi"] > 0 and weighted_boot["p5"] is not None and weighted_boot["p5"] > 0:
+        status = "ELIGIBLE"
+    else:
+        status = "not adopted"
+
+    worst_loss = worst_station_day_loss_per_stake(scored_rows, row_weight_fn=h6w_weight)
+    flat_worst_loss = worst_station_day_loss_per_stake(scored_rows, row_weight_fn=None)
+    return {
+        "n": n,
+        "status": status,
+        "n_scored": len(scored_rows),
+        "boot": weighted_boot,
+        "worst_loss_per_stake": worst_loss,
+        "worst_loss_per_stake_flat": flat_worst_loss,
+    }
+
+
 def evaluate_h4r_h5(
     since: str = T0_R,
     until: "str | None" = None,
@@ -1178,10 +1372,16 @@ def evaluate_h4r_h5(
     from the full lookback-inclusive stream too, though it only ever
     looks FORWARD from a (now-filtered, so already >= *since*) trigger.
 
-    Returns ``{"since", "until", "h4r_primary", "h4r_secondary", "h5"}``.
-    ``h4r_primary``/``h4r_secondary`` add ``n_not_fillable``/``n_entries``
-    to ``h4r_h5_verdict``'s own dict; ``h5`` adds ``score_h5_entries``'s
-    diagnostics (fill rate, win rate filled/unfilled, ROI at displayed).
+    Returns ``{"since", "until", "h4r_primary", "h4r_secondary", "h5",
+    "h6w_h4r", "h6w_h5"}``.
+    - ``h4r_primary``/``h4r_secondary``: add ``n_not_fillable``/``n_entries``
+      to ``h4r_h5_verdict``'s own dict.
+    - ``h5``: adds ``score_h5_entries``'s diagnostics (fill rate, win rate
+      filled/unfilled, ROI at displayed).
+    - ``h6w_h4r``/``h6w_h5``: stake-weighted variants (issue #1545 amendment
+      H6-W), each holding weighted stats/status and worst station-day loss per
+      $1 of average stake (``worst_loss_per_stake`` weighted, and
+      ``worst_loss_per_stake_flat`` for the flat parent).
     """
     rows = load_h4r_h5_snapshots(since=since, until=until, base=snapshot_base, lookback_days=7)
     entries = select_first_qualifying_entries(rows)  # Rule A trigger, 80-97c
@@ -1206,19 +1406,35 @@ def evaluate_h4r_h5(
     )
     h5_rows, h5_diagnostics = score_h5_entries(entries, rows_by_ticker, outcomes)
 
+    h4r_primary_verdict = h4r_h5_verdict(h4r_rows, n_resamples=n_resamples)
     h4r_primary = {
-        **h4r_h5_verdict(h4r_rows, n_resamples=n_resamples),
+        **h4r_primary_verdict,
         "n_not_fillable": n_not_fillable, "n_entries": len(entries),
     }
+
+    h4r_secondary_verdict = h4r_h5_verdict(h4r_secondary_rows, n_resamples=n_resamples)
     h4r_secondary = {
-        **h4r_h5_verdict(h4r_secondary_rows, n_resamples=n_resamples),
+        **h4r_secondary_verdict,
         "n_not_fillable": n_not_fillable_secondary, "n_entries": len(secondary_entries),
     }
-    h5 = {**h4r_h5_verdict(h5_rows, n_resamples=n_resamples), **h5_diagnostics}
+
+    h5_verdict = h4r_h5_verdict(h5_rows, n_resamples=n_resamples)
+    h5 = {**h5_verdict, **h5_diagnostics}
+
+    # H6-W: stake-weighted variants (secondary, cannot override flat-stake parent)
+    h6w_h4r = h6w_verdict(
+        h4r_rows, parent_status=h4r_primary_verdict["status"],
+        n_resamples=n_resamples, seed=1545,
+    )
+    h6w_h5 = h6w_verdict(
+        h5_rows, parent_status=h5_verdict["status"],
+        n_resamples=n_resamples, seed=1545,
+    )
 
     return {
         "since": since, "until": until,
         "h4r_primary": h4r_primary, "h4r_secondary": h4r_secondary, "h5": h5,
+        "h6w_h4r": h6w_h4r, "h6w_h5": h6w_h5,
     }
 
 

@@ -1278,6 +1278,31 @@ def _fmt_h4r_h5_verdict(label: str, result: dict) -> "list[str]":
     return lines
 
 
+def _fmt_h6w_verdict(label: str, h6w_result: dict) -> "list[str]":
+    """Render H6-W stake-weighted variant result (issue #1545 amendment
+    H6-W, implemented in #1589). Tracks weighted and flat parent's worst
+    station-day loss per $1 of average stake as a tail diagnostic."""
+    lines = [
+        f"      [H6-W {label}] n: {h6w_result['n']}  status: {h6w_result['status']}"
+    ]
+    boot = h6w_result.get("boot")
+    if boot and boot.get("mean_roi") is not None:
+        lines.append(
+            f"        weighted mean ROI {_fmt_roi_pct(boot['mean_roi'])}  "
+            f"95% CI [{_fmt_roi_pct(boot['ci_lo'])}, {_fmt_roi_pct(boot['ci_hi'])}]  "
+            f"p5 {_fmt_roi_pct(boot['p5'])}"
+        )
+        worst_w = h6w_result.get("worst_loss_per_stake")
+        worst_f = h6w_result.get("worst_loss_per_stake_flat")
+        worst_w_str = _fmt_roi_pct(worst_w) if worst_w is not None else "n/a"
+        worst_f_str = _fmt_roi_pct(worst_f) if worst_f is not None else "n/a"
+        lines.append(
+            f"        worst station-day loss per $1 stake: "
+            f"weighted {worst_w_str} / flat {worst_f_str}"
+        )
+    return lines
+
+
 def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
     """Real order book (H4 zone) -- issue #1581. See the module section
     above for the full rationale; this is the report-section adapter.
@@ -1361,8 +1386,10 @@ def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
                       "the evaluator's own 10,000-resample run)")
         h4r_h5 = _evaluate_h4r_h5(n_resamples=2000)
         lines.extend(_fmt_h4r_h5_verdict("H4-R 80-97c (primary)", h4r_h5["h4r_primary"]))
+        lines.extend(_fmt_h6w_verdict("80-97c", h4r_h5["h6w_h4r"]))
         lines.extend(_fmt_h4r_h5_verdict("H4-R 90-97c (secondary)", h4r_h5["h4r_secondary"]))
         lines.extend(_fmt_h4r_h5_verdict("H5", h4r_h5["h5"]))
+        lines.extend(_fmt_h6w_verdict("H5", h4r_h5["h6w_h5"]))
         h5 = h4r_h5["h5"]
         if h5.get("fill_rate") is not None:
             lines.append(
