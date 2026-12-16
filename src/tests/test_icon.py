@@ -19,6 +19,7 @@ values directly via ecCodes (_read_icon_value_array).
 
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch, MagicMock
@@ -36,6 +37,7 @@ from src.data.icon import (
     _resolve_icon_cycle,
     _resolve_icon_grid_index,
     fetch_icon_hourly,
+    warm_icon_cache,
 )
 from src.data.hrrr import HourlyTemp
 
@@ -465,6 +467,86 @@ class TestGridDistanceCosLatScaling:
         scaled = _grid_distance_sq(clat, clon, 0.0, 0.0)
 
         np.testing.assert_allclose(naive, scaled)
+
+
+# ---------------------------------------------------------------------------
+# warm_icon_cache — parallel prefetch (#1588 review round 3)
+# ---------------------------------------------------------------------------
+
+class TestWarmIconCache:
+    """A cold fetch_icon_hourly measured ~167s sequentially (24 T_2M
+    downloads at ~6.7s each, plus CLAT/CLON) -- comfortably past
+    capture_forecasts.CAPTURE_FETCH_TIMEOUT_SECONDS (90s). warm_icon_cache
+    fetches the same 26 files in parallel, once per run, before any
+    station's per-fetch timeout starts ticking."""
+
+    def test_fetches_each_var_fxx_exactly_once(self):
+        """26 jobs total: CLAT + CLON (both at the grid step) + one T_2M
+        slice per forecast hour 1..24. No duplicates, nothing missing."""
+        calls: list[tuple[int, str]] = []
+        lock = threading.Lock()
+
+        def fake_fetch(cycle_dt, fxx, cache_dir, ttl_hours, var="T_2M"):
+            with lock:
+                calls.append((fxx, var))
+            return Path(f"/fake/{var}_{fxx:03d}.grib2")
+
+        with (
+            patch("src.data.icon._resolve_icon_cycle", return_value=CYCLE_DT),
+            patch("src.data.grib_cache._get_cache_ttl_hours", return_value=6.0),
+            patch("src.data.grib_cache._get_cache_dir", return_value=Path(".grib_cache")),
+            patch("src.data.icon._fetch_icon_grib", side_effect=fake_fetch),
+        ):
+            fetched = warm_icon_cache()
+
+        assert fetched == 26
+        assert len(calls) == 26
+        assert len(set(calls)) == 26  # no duplicate (fxx, var) pairs
+        assert set(calls) == {(0, "CLAT"), (0, "CLON")} | {(fxx, "T_2M") for fxx in range(1, 25)}
+
+    def test_returns_zero_when_no_cycle_available(self):
+        with (
+            patch("src.data.icon._resolve_icon_cycle", return_value=None),
+            patch("src.data.icon._fetch_icon_grib") as mock_fetch,
+        ):
+            fetched = warm_icon_cache()
+
+        assert fetched == 0
+        mock_fetch.assert_not_called()
+
+    def test_per_file_failure_does_not_raise_and_is_not_counted(self):
+        """A mix of successes and failures: only successes are counted, and
+        nothing propagates."""
+        def fake_fetch(cycle_dt, fxx, cache_dir, ttl_hours, var="T_2M"):
+            if var == "T_2M" and fxx in (1, 2, 3):
+                return None  # simulate a failed download
+            return Path(f"/fake/{var}_{fxx:03d}.grib2")
+
+        with (
+            patch("src.data.icon._resolve_icon_cycle", return_value=CYCLE_DT),
+            patch("src.data.grib_cache._get_cache_ttl_hours", return_value=6.0),
+            patch("src.data.grib_cache._get_cache_dir", return_value=Path(".grib_cache")),
+            patch("src.data.icon._fetch_icon_grib", side_effect=fake_fetch),
+        ):
+            fetched = warm_icon_cache()
+
+        assert fetched == 23  # 26 - 3 failed T_2M fetches
+
+    def test_per_file_exception_does_not_raise_and_is_not_counted(self):
+        def fake_fetch(cycle_dt, fxx, cache_dir, ttl_hours, var="T_2M"):
+            if var == "T_2M" and fxx == 5:
+                raise RuntimeError("connection reset")
+            return Path(f"/fake/{var}_{fxx:03d}.grib2")
+
+        with (
+            patch("src.data.icon._resolve_icon_cycle", return_value=CYCLE_DT),
+            patch("src.data.grib_cache._get_cache_ttl_hours", return_value=6.0),
+            patch("src.data.grib_cache._get_cache_dir", return_value=Path(".grib_cache")),
+            patch("src.data.icon._fetch_icon_grib", side_effect=fake_fetch),
+        ):
+            fetched = warm_icon_cache()  # must not raise
+
+        assert fetched == 25
 
 
 # ---------------------------------------------------------------------------

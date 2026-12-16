@@ -36,6 +36,15 @@ degree of latitude) and masks non-finite CLAT/CLON/T_2M values rather than
 letting a missing cell silently win an ``argmin``. No additional in-process
 cache: re-parsing an already disk-cached CLAT/CLON pair measured ~0.03-0.09s
 on the server (#1588 PR), too fast to be worth the extra global state.
+
+A cold ``fetch_icon_hourly`` call downloads CLAT+CLON plus 24 T_2M slices
+**sequentially** and measured ~167s on the server (#1588 PR) — well over
+``capture_forecasts.CAPTURE_FETCH_TIMEOUT_SECONDS`` (90s). :func:`warm_icon_cache`
+pre-fetches the same 26 files **in parallel** (a small thread pool) once per
+run, before any station's per-fetch timeout starts ticking, mirroring
+issue #895's GEFS cache warm-up (``capture_forecasts._warm_gefs_cache``).
+Every station's subsequent ``fetch_icon_hourly`` call is then a warm-cache
+hit.
 """
 
 from __future__ import annotations
@@ -277,9 +286,84 @@ def _resolve_icon_grid_index(
     return int(np.argmin(dist))
 
 
+# Number of worker threads for warm_icon_cache's parallel prefetch. Small —
+# this is 26 short-lived HTTP downloads against one DWD host, not something
+# that benefits from heavy concurrency, and a smaller pool is gentler on the
+# opendata server.
+_WARMUP_MAX_WORKERS = 6
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+def warm_icon_cache() -> int:
+    """Pre-fetch CLAT+CLON and all 24 T_2M forecast-hour slices for the
+    latest ICON-EU cycle, in parallel, once per capture run (#1588).
+
+    A cold ``fetch_icon_hourly`` call downloads these 26 files
+    **sequentially** and measured ~167s on the server — well past
+    ``capture_forecasts.CAPTURE_FETCH_TIMEOUT_SECONDS`` (90s), so the first
+    EU station in a run would always time out, and (per
+    ``capture_forecasts._call_with_timeout``) its abandoned worker thread
+    keeps downloading in the background and can race later stations into
+    re-requesting files that aren't cached yet. Fetching the same 26 files
+    with a small thread pool first means every station's subsequent
+    ``fetch_icon_hourly`` call is a warm-cache hit.
+
+    Resolves its own cycle (does not take one as an argument) so it can run
+    standalone before any station is known, mirroring issue #895's GEFS
+    cache warm-up (``capture_forecasts._warm_gefs_cache``).
+
+    Returns the number of files successfully fetched/cached (0-26). Returns
+    0 (without raising) if no cycle can be resolved at all; a per-file
+    failure is logged and simply not counted — callers should treat any
+    return value, including 0, as "the per-station path may still need to
+    fetch cold" rather than as an error to propagate.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from src.data.grib_cache import _get_cache_dir, _get_cache_ttl_hours
+
+    cycle_dt = _resolve_icon_cycle()
+    if cycle_dt is None:
+        log.warning("[icon] warm-up: no available ICON-EU cycle found")
+        return 0
+
+    ttl_hours = _get_cache_ttl_hours()
+    cache_dir = _get_cache_dir()
+
+    # Exactly one job per (var, fxx): the two grid files, then one T_2M
+    # slice per forecast hour.
+    jobs: list[tuple[int, str]] = [(_GRID_STEP_FXX, "CLAT"), (_GRID_STEP_FXX, "CLON")]
+    jobs += [(fxx, "T_2M") for fxx in _FORECAST_HOURS]
+
+    fetched = 0
+    with ThreadPoolExecutor(
+        max_workers=_WARMUP_MAX_WORKERS, thread_name_prefix="icon-warmup",
+    ) as pool:
+        future_to_job = {
+            pool.submit(_fetch_icon_grib, cycle_dt, fxx, cache_dir, ttl_hours, var): (fxx, var)
+            for fxx, var in jobs
+        }
+        for future in as_completed(future_to_job):
+            fxx, var = future_to_job[future]
+            try:
+                path = future.result()
+            except Exception as exc:
+                log.warning("[icon] warm-up: %s fxx=%03d raised: %s", var, fxx, exc)
+                continue
+            if path is not None:
+                fetched += 1
+            else:
+                log.warning("[icon] warm-up: failed to fetch %s fxx=%03d", var, fxx)
+
+    log.info(
+        "[icon] warm-up: fetched %d/%d files for cycle %s",
+        fetched, len(jobs), cycle_dt.strftime("%Y-%m-%dT%HZ"),
+    )
+    return fetched
+
 
 def fetch_icon_hourly(
     lat: float,
