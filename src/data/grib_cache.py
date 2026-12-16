@@ -260,9 +260,13 @@ def _resolve_latest_cycle(model: str, fxx: int = 0):
     publication lag are both crossed naturally; it is also probed in 6-hour
     steps (not hourly) since every other hour cannot possibly be a cycle.
 
-    The result is cached per (model, fxx, aligned cycle hour) within this
-    process (issue #1587) so a capture run resolves each (model, fxx) at
-    most once rather than once per station.
+    A successful resolution is cached per (model, fxx, aligned cycle hour)
+    within this process (issue #1587) so a capture run resolves each
+    (model, fxx) at most once rather than once per station. A failure
+    (no cycle found) is deliberately NOT cached: today, every station
+    retries resolution independently, so a transient outage (e.g. a host
+    DNS failure) only costs that one probe; caching None would instead
+    disable the model for every remaining station in the run.
 
     Args:
         model: herbie model name (e.g. "hrrr", "gefs").
@@ -325,6 +329,9 @@ def _resolve_latest_cycle(model: str, fxx: int = 0):
 
     if result is None:
         log.warning("[grib_cache] no available cycle found for %s in last %dh", model, MAX_LOOKBACK_HOURS)
+        # Do not cache a failure: a transient outage must not disable this
+        # model for every remaining station in the run (issue #1587 review).
+        return None
 
     _CYCLE_CACHE[cache_key] = result
     return result

@@ -295,6 +295,41 @@ class TestCycleResolutionCaching:
 
         assert call_count == 2, "different fxx values must not share a cache entry"
 
+    def test_failed_resolution_is_not_cached_and_retries(self):
+        """A failure (every probe unpublished) must never be cached.
+
+        Caching None would disable a model for every remaining station in a
+        run after one transient outage (e.g. a host DNS failure), where
+        today each station retries independently. A later call for the same
+        (model, fxx) must probe again and can succeed once the backend
+        recovers.
+        """
+        from src.data.grib_cache import _resolve_latest_cycle
+
+        call_count = 0
+        should_fail = True
+
+        def fake_herbie(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return _unpublished() if should_fail else _published()
+
+        sys.modules["herbie"] = _make_herbie_module(fake_herbie)
+        try:
+            first = _resolve_latest_cycle("hrrr", fxx=9)
+            calls_after_first = call_count
+            should_fail = False
+            second = _resolve_latest_cycle("hrrr", fxx=9)
+        finally:
+            sys.modules.pop("herbie", None)
+
+        assert first is None, "first call should fail (every probe unpublished)"
+        assert second is not None, "second call must retry, not reuse a cached failure"
+        assert call_count > calls_after_first, (
+            "Herbie must be constructed again on the second call; a failed "
+            "resolution must never be cached"
+        )
+
 
 class TestHerbiePriorityExcludesAzure:
     """Issue #1587: every Herbie(...) built by _resolve_latest_cycle must exclude azure."""
