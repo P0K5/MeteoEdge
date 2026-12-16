@@ -3022,6 +3022,24 @@ EOF_SCRIPT
 
 All five shadow sources (GEFS, HRRR, NBM, ECMWF, ICON) are store/log only. They have zero effect on the live envelope, FORECAST_STACK, daily-high blend, or EMOS consumption. Each source is wrapped in an independent `try/except Exception` so a single source failure never affects the others.
 
+### Forecast-Capture Timeouts (issues #717, #895, #1588)
+
+`src/scripts/capture_forecasts.py` wraps every per-channel fetch in a hard
+wall-clock timeout so one hung download can't stall the whole capture loop
+(#717). Two sources ("warm-up" fetches that structurally take far longer
+than a single per-station fetch) get their own larger budget instead of
+sharing the default, each pre-downloading a per-cycle shared cache once at
+run start so no individual station pays the cold-start cost.
+
+| Variable | Default | Unit | Description |
+|----------|---------|------|-------------|
+| `CAPTURE_FETCH_TIMEOUT_SECONDS` | 90 | seconds | Default per-fetch timeout (issue #717) applied to every `_call_with_timeout` call that doesn't pass an explicit `_timeout` — i.e. every per-station channel fetch (NWS, Open-Meteo, GFS, GEFS, HRRR, NBM, ECMWF, ICON). The worker thread is not forcibly killed on timeout; it's abandoned to finish or error out in the background while the capture loop moves on. |
+| `CAPTURE_GEFS_WARMUP_TIMEOUT_SECONDS` | 600 | seconds | Budget for `_warm_gefs_cache` (issue #895), which does 31 member GRIB downloads in one call — ~31x the work of a single-channel fetch, so holding it to `CAPTURE_FETCH_TIMEOUT_SECONDS` reproduced the #895 bug (first station in `STATIONS` paid for all 31 downloads and blew the per-fetch timeout on nearly every run). |
+| `CAPTURE_ICON_WARMUP_TIMEOUT_SECONDS` | 180 | seconds | Budget for `_warm_icon_cache` (issue #1588), which pre-fetches ICON-EU's CLAT/CLON grid + all 24 T_2M forecast-hour slices via `src.data.icon.warm_icon_cache()` (a 6-worker parallel prefetch) before the station loop. A cold, sequential `fetch_icon_hourly` measured ~167s on the server — past the 90s default — so without this warm-up the first EU station would always time out and its abandoned worker thread could race later stations into re-requesting not-yet-cached files. Measured cold warm-up ~14s (6-worker parallel) against this 180s budget. |
+
+All three are optional — every default above is what ships without any
+`.env` entry; set one only to tune the timeout for a given deployment.
+
 ### EMOS Retrain Scoping (issue #494)
 
 EMOS retrain is always scoped to the active FORECAST_STACK. The mapping of stack → model tags is `src/config.py:FORECAST_STACK_MODELS`. Run `scripts/auto_retrain_probability_calibration.py` (reads FORECAST_STACK from DB automatically). Never call `fetch_training_data` without `regime` or `forecast_source` — it raises ValueError.
