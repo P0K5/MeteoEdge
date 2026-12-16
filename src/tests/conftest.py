@@ -106,6 +106,29 @@ def _reset_nws_forecast_cache():
         mod._NWS_FORECAST_CACHE.update(saved)
 
 
+@pytest.fixture(autouse=True)
+def _reset_grib_cycle_cache():
+    """Clear the issue #1587 process-level GRIB cycle-resolution cache.
+
+    ``src.data.grib_cache._CYCLE_CACHE`` is keyed by (model, fxx, aligned
+    cycle hour) and is meant to persist within a real capture run so every
+    station reuses the first resolution. Left alone across tests in the same
+    process (xdist packs multiple files onto one worker), a (model, fxx)
+    pair resolved with one test's fake ``herbie`` module would leak into a
+    later test expecting a fresh resolution for the same pair within the
+    same wall-clock hour — same hazard as ``_reset_nws_forecast_cache`` above.
+    """
+    mod = sys.modules.get("src.data.grib_cache")
+    if mod is None:
+        yield
+        return
+    mod._CYCLE_CACHE.clear()
+    try:
+        yield
+    finally:
+        mod._CYCLE_CACHE.clear()
+
+
 class _CaptureHandler(logging.Handler):
     """Collect records rendered by this handler's formatter (strings, not LogRecords)."""
 

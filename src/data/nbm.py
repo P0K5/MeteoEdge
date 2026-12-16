@@ -133,12 +133,17 @@ def _resolve_nbm_cycle(fxx: int = 0) -> Optional[datetime]:
     except ImportError as exc:
         raise ImportError("herbie-data is required: pip install herbie-data") from exc
 
+    from src.data.grib_cache import HERBIE_SOURCE_PRIORITY
+
     now_utc = datetime.now(timezone.utc)
     candidate = _floor_to_nbm_cycle(now_utc)
 
     for attempt in range(_NBM_MAX_LOOKBACK_CYCLES + 1):
         try:
-            H = Herbie(candidate.replace(tzinfo=None), model="nbm", fxx=fxx, verbose=False)
+            H = Herbie(
+                candidate.replace(tzinfo=None), model="nbm", fxx=fxx, verbose=False,
+                priority=HERBIE_SOURCE_PRIORITY,
+            )
             if H.grib is not None:
                 log.debug("[nbm] resolved cycle: %s (attempt %d)", candidate, attempt)
                 return candidate.replace(tzinfo=None)
@@ -185,11 +190,16 @@ def _fetch_tmax_herbie(cycle_dt: datetime, target_date: date, lat: float, lon: f
     except ImportError:
         return None
 
+    from src.data.grib_cache import HERBIE_SOURCE_PRIORITY
+
     # TMAX is typically at fxx=24 relative to the cycle for "next-day" max.
     # We probe the fxx values that cover target_date, preferring lower fxx.
     for fxx in _fxx_range_for_date(cycle_dt, target_date):
         try:
-            H = Herbie(cycle_dt.replace(tzinfo=None), model="nbm", fxx=fxx, verbose=False)
+            H = Herbie(
+                cycle_dt.replace(tzinfo=None), model="nbm", fxx=fxx, verbose=False,
+                priority=HERBIE_SOURCE_PRIORITY,
+            )
             ds = H.xarray(":TMAX:2 m above ground:", remove_grib=False)
             if ds is None:
                 continue
