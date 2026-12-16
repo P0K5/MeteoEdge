@@ -1223,36 +1223,44 @@ def worst_station_day_loss_per_stake(
     row_weight_fn: "callable[[dict], float] | None" = None,
 ) -> "float | None":
     """Compute worst single station-day loss per $1 of average stake (H6-W
-    diagnostic). Groups rows by cluster_key (station, settlement_date), sums
-    weighted loss in each group, and returns the maximum as a fraction of the
-    average stake in that group. Used for H6-W's tail diagnostic in both
-    weighted and flat-stake versions.
+    diagnostic, issue #1545 amendment H6-W). Groups rows by cluster_key
+    (station, settlement_date), sums weighted loss in each group, and
+    normalizes by the mean weight across all scored rows. Returns the most
+    negative value.
 
-    When *row_weight_fn* is provided, weights each loss; otherwise unweighted.
+    Per amendment: "worst single station-day loss per $1 of average stake" =
+    for each cluster, Σ(wᵢ·roiᵢ) / w̄, where w̄ = mean(w) over all scored
+    rows. When *row_weight_fn* is None (unweighted), all w=1.0, so w̄=1 and
+    the result is just Σ(roi) per cluster.
     """
     if not rows:
         return None
 
-    clusters_loss: "dict[tuple, tuple[float, float]]" = defaultdict(lambda: (0.0, 0.0))
+    # Collect valid rows and their weights
+    valid_rows: "list[tuple[dict, float]]" = []
     for r in rows:
-        if r["roi"] is None:
-            continue
-        w = row_weight_fn(r) if row_weight_fn else 1.0
-        cluster_key = r["cluster_key"]
-        loss = r["roi"]  # roi can be negative (loss)
-        total_w, total_loss = clusters_loss[cluster_key]
-        clusters_loss[cluster_key] = (total_w + w, total_loss + w * loss)
+        if r["roi"] is not None:
+            w = row_weight_fn(r) if row_weight_fn else 1.0
+            valid_rows.append((r, w))
 
-    if not clusters_loss:
+    if not valid_rows:
         return None
+
+    # Compute mean weight across all scored rows
+    mean_weight = sum(w for _, w in valid_rows) / len(valid_rows)
+
+    # Group by cluster and sum weighted losses
+    clusters_loss: "dict[tuple, float]" = defaultdict(float)
+    for r, w in valid_rows:
+        cluster_key = r["cluster_key"]
+        clusters_loss[cluster_key] += w * r["roi"]
 
     # Find worst (most negative) loss per $1 of average stake
     worst = None
-    for total_w, total_loss in clusters_loss.values():
-        if total_w > 0:
-            loss_per_stake = total_loss / total_w
-            if worst is None or loss_per_stake < worst:
-                worst = loss_per_stake
+    for total_loss in clusters_loss.values():
+        loss_per_stake = total_loss / mean_weight if mean_weight > 0 else 0.0
+        if worst is None or loss_per_stake < worst:
+            worst = loss_per_stake
     return worst
 
 
@@ -1268,14 +1276,13 @@ def h6w_verdict(
     Issue #1545 H6-W amendment specifies:
     - Below 400: "collecting" (no stats).
     - 400–999: descriptive only, no decision.
-    - At 1,000: IF parent is DROP → H6-W is DROP. Else IF weighted mean > 0
-      AND weighted p5 > 0 → "ELIGIBLE", else "not adopted".
-    - At 2,000: same logic as 1,000; "not adopted" becomes a permanent no.
-    - If parent is CONTINUE at any checkpoint, so is H6-W (keeping the same
-      first-N scoring).
+    - At 1,000 and beyond: IF parent is DROP → H6-W is DROP. Else (parent
+      ELIGIBLE or CONTINUE) → H6-W is ELIGIBLE if weighted mean > 0 AND
+      weighted p5 > 0, else "not adopted". H6-W cannot rescue a failed parent.
 
-    Returns dict with keys: ``n``, ``status``, ``n_scored``, ``boot``, and
-    ``worst_loss_per_stake`` (the tail diagnostic).
+    Returns dict with keys: ``n``, ``status``, ``n_scored``, ``boot``,
+    ``worst_loss_per_stake`` (weighted tail diagnostic), and
+    ``worst_loss_per_stake_flat`` (flat parent tail diagnostic).
     """
     n = len(rows)
     if n < H4R_H5_FIRST_READ_N:

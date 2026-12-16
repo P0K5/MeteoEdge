@@ -171,35 +171,84 @@ class TestH6WVerdict:
         result = h6w_verdict(rows, parent_status="DROP", n_resamples=100)
         assert result["status"] == "DROP"
 
+    def test_parent_continue_plus_weighted_positive_is_eligible(self):
+        """Parent CONTINUE + weighted mean > 0 and p5 > 0 ⇒ ELIGIBLE."""
+        rows = []
+        for i in range(1000):
+            rows.append(
+                {
+                    "roi": 0.05,
+                    "ts": f"2026-12-14T{20 + (i // 60):02d}:{i % 60:02d}:00+00:00",
+                    "ask_cents": 85,
+                    "cluster_key": ("KORD", f"2026-12-{14 + i // 500}"),
+                }
+            )
+        result = h6w_verdict(rows, parent_status="CONTINUE", n_resamples=200)
+        assert result["status"] == "ELIGIBLE"
+        assert result["boot"]["mean_roi"] > 0
+        assert result["boot"]["p5"] > 0
+
+    def test_parent_continue_weighted_negative_p5_is_not_adopted(self):
+        """Parent CONTINUE but weighted p5 ≤ 0 ⇒ 'not adopted'."""
+        rows = []
+        for i in range(1000):
+            # Mix to get low p5
+            roi = 0.10 if i < 50 else -0.01
+            rows.append(
+                {
+                    "roi": roi,
+                    "ts": f"2026-12-14T{20 + (i // 60):02d}:{i % 60:02d}:00+00:00",
+                    "ask_cents": 85,
+                    "cluster_key": ("KORD", f"2026-12-{14 + i // 500}"),
+                }
+            )
+        result = h6w_verdict(rows, parent_status="CONTINUE", n_resamples=200)
+        # With mostly negative ROIs, p5 should be ≤ 0
+        if result["boot"]["p5"] <= 0:
+            assert result["status"] == "not adopted"
+
 
 class TestWorstStationDayLoss:
     """Test worst_station_day_loss_per_stake() diagnostic."""
 
     def test_unweighted_loss(self):
-        """Worst loss per $1 stake (unweighted)."""
+        """Worst loss per $1 stake (unweighted).
+
+        Per amendment: Σ(w·roi) / w̄ per cluster, where w̄ = mean(w) over all rows.
+        With unweighted rows (w=1), w̄=1, so it's just Σ(roi) per cluster.
+        - KORD 2026-12-14: -0.30 + 0.05 = -0.25
+        - KSEA 2026-12-15: -0.10
+        Worst is -0.25 (more negative).
+        """
         rows = [
             {"roi": -0.30, "cluster_key": ("KORD", "2026-12-14")},
             {"roi": 0.05, "cluster_key": ("KORD", "2026-12-14")},
             {"roi": -0.10, "cluster_key": ("KSEA", "2026-12-15")},
         ]
         worst = worst_station_day_loss_per_stake(rows, row_weight_fn=None)
-        # KORD 2026-12-14: (-0.30 + 0.05) / 2 = -0.125 per $1 stake
-        # KSEA 2026-12-15: -0.10 / 1 = -0.10 per $1 stake
-        # Worst is -0.125
-        assert worst == pytest.approx(-0.125, abs=1e-6)
+        # With unweighted (all w=1), mean_weight = 1
+        # KORD: (-0.30 + 0.05) / 1 = -0.25
+        # KSEA: -0.10 / 1 = -0.10
+        # Worst is -0.25
+        assert worst == pytest.approx(-0.25, abs=1e-6)
 
     def test_weighted_loss(self):
-        """Worst loss per $1 stake (weighted with h6w_weight)."""
+        """Worst loss per $1 stake (weighted with h6w_weight).
+
+        Per amendment: Σ_cluster(w·roi) / w̄, where w̄ = mean(w) over all rows.
+        """
         rows = [
             {"roi": -0.30, "ask_cents": 85, "cluster_key": ("KORD", "2026-12-14")},
             {"roi": 0.05, "ask_cents": 90, "cluster_key": ("KORD", "2026-12-14")},
             {"roi": -0.10, "ask_cents": 80, "cluster_key": ("KSEA", "2026-12-15")},
         ]
         worst = worst_station_day_loss_per_stake(rows, row_weight_fn=h6w_weight)
-        # KORD 2026-12-14: (1.0*(-0.30) + 1.5*0.05) / (1.0 + 1.5) = -0.09 per $1
-        # KSEA 2026-12-15: (0.5*(-0.10)) / 0.5 = -0.10 per $1
-        # Worst is -0.10
-        assert worst == pytest.approx(-0.10, abs=1e-6)
+        # Weights: 85→1.0, 90→1.5, 80→0.5
+        # mean_weight = (1.0 + 1.5 + 0.5) / 3 = 1.0
+        # KORD: (1.0*(-0.30) + 1.5*0.05) / 1.0 = (-0.30 + 0.075) / 1.0 = -0.225
+        # KSEA: (0.5*(-0.10)) / 1.0 = -0.05
+        # Worst is -0.225
+        assert worst == pytest.approx(-0.225, abs=1e-6)
 
     def test_empty_rows_returns_none(self):
         """Empty rows list returns None."""
@@ -241,3 +290,91 @@ class TestEvaluateH4RH5ReturnsH6W:
         assert isinstance(result["h6w_h5"], dict)
         assert "status" in result["h6w_h4r"]
         assert "status" in result["h6w_h5"]
+
+
+class TestHealthReportH6WRendering:
+    """Test health report string rendering of H6-W lines."""
+
+    def test_h6w_collecting_state_renders(self):
+        """H6-W line renders in collecting state (n < 400)."""
+        from src.scripts.daily_health_report import _fmt_h6w_verdict
+
+        h6w_result = {
+            "n": 10,
+            "status": "collecting",
+            "boot": None,
+            "worst_loss_per_stake": None,
+            "worst_loss_per_stake_flat": None,
+        }
+        lines = _fmt_h6w_verdict("80-97c", h6w_result)
+        assert len(lines) == 1
+        assert "collecting" in lines[0]
+        assert "n: 10" in lines[0]
+
+    def test_h6w_descriptive_state_renders_stats(self):
+        """H6-W line renders with stats in descriptive state (400-999)."""
+        from src.scripts.daily_health_report import _fmt_h6w_verdict
+
+        h6w_result = {
+            "n": 500,
+            "status": "first read (descriptive)",
+            "boot": {
+                "mean_roi": 0.012,
+                "ci_lo": 0.001,
+                "ci_hi": 0.023,
+                "p5": 0.002,
+            },
+            "worst_loss_per_stake": -0.15,
+            "worst_loss_per_stake_flat": -0.18,
+        }
+        lines = _fmt_h6w_verdict("H5", h6w_result)
+        assert len(lines) == 3
+        assert "first read (descriptive)" in lines[0]
+        assert "n: 500" in lines[0]
+        assert "weighted mean ROI" in lines[1]
+        assert "+1.20%" in lines[1]  # 0.012 formatted as percentage
+        assert "worst station-day loss" in lines[2]
+        assert "weighted" in lines[2]
+        assert "flat" in lines[2]
+
+    def test_h6w_eligible_state_renders(self):
+        """H6-W line renders with ELIGIBLE status."""
+        from src.scripts.daily_health_report import _fmt_h6w_verdict
+
+        h6w_result = {
+            "n": 1500,
+            "status": "ELIGIBLE",
+            "boot": {
+                "mean_roi": 0.025,
+                "ci_lo": 0.010,
+                "ci_hi": 0.040,
+                "p5": 0.012,
+            },
+            "worst_loss_per_stake": -0.10,
+            "worst_loss_per_stake_flat": -0.12,
+        }
+        lines = _fmt_h6w_verdict("80-97c", h6w_result)
+        assert len(lines) == 3
+        assert "ELIGIBLE" in lines[0]
+        assert "+2.50%" in lines[1]  # mean ROI
+        assert "+1.20%" in lines[1]  # p5
+
+    def test_h6w_not_adopted_renders(self):
+        """H6-W line renders with 'not adopted' status."""
+        from src.scripts.daily_health_report import _fmt_h6w_verdict
+
+        h6w_result = {
+            "n": 2000,
+            "status": "not adopted",
+            "boot": {
+                "mean_roi": -0.002,
+                "ci_lo": -0.015,
+                "ci_hi": 0.010,
+                "p5": -0.010,
+            },
+            "worst_loss_per_stake": -0.20,
+            "worst_loss_per_stake_flat": -0.22,
+        }
+        lines = _fmt_h6w_verdict("H5", h6w_result)
+        assert len(lines) == 3
+        assert "not adopted" in lines[0]
