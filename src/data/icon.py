@@ -27,14 +27,21 @@ per-point lat/lon for this grid type, so :func:`grib_cache._read_grib_nearest`
 (which assumes a regular or curvilinear lat/lon grid) does not work here.
 DWD separately publishes the per-cell centre coordinates as the ``CLAT``/
 ``CLON`` fields at step ``PT000H00M`` of every run, in the same cell order as
-every other field for that run. This module fetches/caches CLAT/CLON once per
-cycle and reads ecCodes value arrays directly (bypassing grib_cache) to do
-the nearest-cell lookup itself.
+every other field for that run. This module fetches/caches CLAT/CLON on disk
+once per cycle (shared across every station via grib_cache's existing TTL
+cache) and reads ecCodes value arrays directly (bypassing grib_cache) to do
+the nearest-cell lookup itself. The lookup scales longitude by cos(lat)
+(ICON-EU spans 29-72N, where a degree of longitude is far shorter than a
+degree of latitude) and masks non-finite CLAT/CLON/T_2M values rather than
+letting a missing cell silently win an ``argmin``. No additional in-process
+cache: re-parsing an already disk-cached CLAT/CLON pair measured ~0.03-0.09s
+on the server (#1588 PR), too fast to be worth the extra global state.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -65,6 +72,13 @@ _DWD_BASE = "https://opendata.dwd.de/weather/nwp/v1/m/icon-eu/p"
 # Step segment used to resolve/fetch the grid-coordinate fields (invariant
 # per run, published once at the analysis step).
 _GRID_STEP_FXX = 0
+
+# No in-process cache for CLAT/CLON: measured on the server (#1588 PR) at
+# ~0.03-0.09s to re-parse an already disk-cached CLAT/CLON pair via ecCodes —
+# well under the threshold where in-process memoisation would be worth the
+# added global-state/test-isolation complexity. The one-time network fetch
+# (~6s) is already deduplicated per cycle by grib_cache's on-disk TTL cache,
+# shared across every station regardless of this module.
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +226,21 @@ def _read_icon_value_array(path: Path):
             eccodes.codes_release(gid)
 
 
+def _grid_distance_sq(clat, clon, lat: float, lon: float):
+    """Planar-approximate squared distance from (lat, lon) to each grid cell.
+
+    The longitude term is scaled by cos(lat) because a degree of longitude
+    at ICON-EU latitudes (29-72N) covers only ~0.3-0.87x the ground distance
+    of a degree of latitude; an unscaled squared-difference systematically
+    distorts which neighbouring native-grid cell is truly nearest (#1588
+    review) and can select a cell several km off for east/west-displaced
+    candidates. *lat* (the query latitude) is used for the scale since every
+    candidate cell here is within one ICON-EU grid spacing (~6.5 km).
+    """
+    lon_scale = math.cos(math.radians(lat))
+    return (clat - lat) ** 2 + ((clon - lon) * lon_scale) ** 2
+
+
 def _resolve_icon_grid_index(
     cycle_dt: datetime,
     lat: float,
@@ -221,7 +250,8 @@ def _resolve_icon_grid_index(
 ) -> Optional[int]:
     """Fetch/cache CLAT+CLON for *cycle_dt* and return the nearest cell index to (lat, lon).
 
-    Returns None if either coordinate file can't be fetched or parsed.
+    Returns None if either coordinate file can't be fetched or parsed, or if
+    every cell has a non-finite CLAT/CLON (both are masked out of the search).
     """
     import numpy as np  # type: ignore[import]
 
@@ -237,7 +267,13 @@ def _resolve_icon_grid_index(
         log.warning("[icon] invalid grid coordinates for cycle %s", cycle_dt)
         return None
 
-    dist = (clat - lat) ** 2 + (clon - lon) ** 2
+    finite_mask = np.isfinite(clat) & np.isfinite(clon)
+    if not finite_mask.any():
+        log.warning("[icon] no finite grid coordinates for cycle %s", cycle_dt)
+        return None
+
+    dist = _grid_distance_sq(clat, clon, lat, lon)
+    dist = np.where(finite_mask, dist, np.inf)
     return int(np.argmin(dist))
 
 
@@ -306,6 +342,9 @@ def fetch_icon_hourly(
             log.debug("[icon] fxx=%03d read returned None for %s", fxx, label)
             continue
         kelvin = float(values[grid_idx])
+        if not math.isfinite(kelvin):
+            log.debug("[icon] fxx=%03d non-finite value at grid cell for %s — skipping", fxx, label)
+            continue
         temp_f = _kelvin_to_fahrenheit(kelvin)
         valid_time = cycle_dt + timedelta(hours=fxx)
         results.append(HourlyTemp(ts_utc=valid_time, temp_f=temp_f))

@@ -30,6 +30,7 @@ from src.data.icon import (
     _dwd_step_segment,
     _dwd_url,
     _fetch_icon_grib,
+    _grid_distance_sq,
     _is_eu_domain,
     _kelvin_to_fahrenheit,
     _resolve_icon_cycle,
@@ -322,6 +323,149 @@ class TestResolveIconGridIndex:
 
         assert idx is None
 
+    def test_masks_nan_clat_clon_cells(self, tmp_path):
+        """A NaN CLAT/CLON entry must never win argmin just by being first."""
+        import numpy as np
+
+        # idx 0 is NaN but would otherwise be nearest by raw degree offset;
+        # idx 1 is the real nearest finite cell; idx 2 is finite but farther.
+        clat = np.array([51.2, 51.0, 49.0])
+        clon = np.array([float("nan"), 0.0, 0.0])
+        fake_clat_path = tmp_path / "clat.grib2"
+        fake_clon_path = tmp_path / "clon.grib2"
+
+        def fake_fetch(cycle_dt, fxx, cache_dir, ttl_hours, var="T_2M"):
+            return fake_clat_path if var == "CLAT" else fake_clon_path
+
+        def fake_read(path):
+            return clat if path == fake_clat_path else clon
+
+        with (
+            patch("src.data.icon._fetch_icon_grib", side_effect=fake_fetch),
+            patch("src.data.icon._read_icon_value_array", side_effect=fake_read),
+        ):
+            idx = _resolve_icon_grid_index(CYCLE_DT, 51.2, 0.0, tmp_path, 6.0)
+
+        assert idx == 1
+
+    def test_masks_nan_in_clon_only(self, tmp_path):
+        """A NaN in CLON alone (CLAT finite) must also be masked out."""
+        import numpy as np
+
+        clat = np.array([51.2, 51.0])
+        clon = np.array([0.0, float("nan")])
+        fake_clat_path = tmp_path / "clat.grib2"
+        fake_clon_path = tmp_path / "clon.grib2"
+
+        def fake_fetch(cycle_dt, fxx, cache_dir, ttl_hours, var="T_2M"):
+            return fake_clat_path if var == "CLAT" else fake_clon_path
+
+        def fake_read(path):
+            return clat if path == fake_clat_path else clon
+
+        with (
+            patch("src.data.icon._fetch_icon_grib", side_effect=fake_fetch),
+            patch("src.data.icon._read_icon_value_array", side_effect=fake_read),
+        ):
+            idx = _resolve_icon_grid_index(CYCLE_DT, 51.2, 0.0, tmp_path, 6.0)
+
+        assert idx == 0
+
+    def test_returns_none_when_all_coords_non_finite(self, tmp_path):
+        import numpy as np
+
+        clat = np.array([float("nan"), float("inf")])
+        clon = np.array([0.0, 0.0])
+        fake_clat_path = tmp_path / "clat.grib2"
+        fake_clon_path = tmp_path / "clon.grib2"
+
+        def fake_fetch(cycle_dt, fxx, cache_dir, ttl_hours, var="T_2M"):
+            return fake_clat_path if var == "CLAT" else fake_clon_path
+
+        def fake_read(path):
+            return clat if path == fake_clat_path else clon
+
+        with (
+            patch("src.data.icon._fetch_icon_grib", side_effect=fake_fetch),
+            patch("src.data.icon._read_icon_value_array", side_effect=fake_read),
+        ):
+            idx = _resolve_icon_grid_index(CYCLE_DT, 51.2, 0.0, tmp_path, 6.0)
+
+        assert idx is None
+
+
+# ---------------------------------------------------------------------------
+# _grid_distance_sq — cos(lat) longitude scaling (#1588 review blocker)
+# ---------------------------------------------------------------------------
+
+class TestGridDistanceCosLatScaling:
+    """A naive unscaled squared-distance and the cos(lat)-scaled fix must be
+    able to disagree on which cell is nearest — proving the scaling matters,
+    not just that *some* distance function exists."""
+
+    # Target at lat=60 (cos(60°) == 0.5 exactly, convenient for hand checking).
+    TARGET_LAT = 60.0
+    TARGET_LON = 0.0
+    CLAT = [60.0, 60.3]   # idx 0: pure-longitude neighbour; idx 1: pure-latitude neighbour
+    CLON = [0.5, 0.0]
+
+    def _naive_unscaled_dist_sq(self, clat, clon, lat, lon):
+        return [(la - lat) ** 2 + (lo - lon) ** 2 for la, lo in zip(clat, clon)]
+
+    def test_naive_and_scaled_distance_disagree_on_nearest_cell(self):
+        import numpy as np
+
+        clat = np.array(self.CLAT)
+        clon = np.array(self.CLON)
+
+        naive = self._naive_unscaled_dist_sq(clat, clon, self.TARGET_LAT, self.TARGET_LON)
+        naive_idx = int(np.argmin(naive))
+
+        scaled = _grid_distance_sq(clat, clon, self.TARGET_LAT, self.TARGET_LON)
+        scaled_idx = int(np.argmin(scaled))
+
+        # This is the whole point of the fix: the two methods must disagree
+        # for this configuration, or the test doesn't exercise the bug.
+        assert naive_idx != scaled_idx
+        assert naive_idx == 1    # the bug: naive squared-distance picks the latitude neighbour
+        assert scaled_idx == 0   # the fix: cos(lat)-scaled distance correctly picks the longitude neighbour
+
+    def test_resolve_icon_grid_index_uses_scaled_distance(self, tmp_path):
+        """End-to-end: _resolve_icon_grid_index must pick the cos(lat)-correct
+        cell, not the one a naive unscaled distance would pick."""
+        import numpy as np
+
+        clat = np.array(self.CLAT)
+        clon = np.array(self.CLON)
+        fake_clat_path = tmp_path / "clat.grib2"
+        fake_clon_path = tmp_path / "clon.grib2"
+
+        def fake_fetch(cycle_dt, fxx, cache_dir, ttl_hours, var="T_2M"):
+            return fake_clat_path if var == "CLAT" else fake_clon_path
+
+        def fake_read(path):
+            return clat if path == fake_clat_path else clon
+
+        with (
+            patch("src.data.icon._fetch_icon_grib", side_effect=fake_fetch),
+            patch("src.data.icon._read_icon_value_array", side_effect=fake_read),
+        ):
+            idx = _resolve_icon_grid_index(CYCLE_DT, self.TARGET_LAT, self.TARGET_LON, tmp_path, 6.0)
+
+        assert idx == 0
+
+    def test_equator_scaling_is_a_no_op(self):
+        """cos(0) == 1, so at the equator scaled and unscaled distance agree."""
+        import numpy as np
+
+        clat = np.array([0.0, 0.5])
+        clon = np.array([0.4, 0.0])
+
+        naive = self._naive_unscaled_dist_sq(clat, clon, 0.0, 0.0)
+        scaled = _grid_distance_sq(clat, clon, 0.0, 0.0)
+
+        np.testing.assert_allclose(naive, scaled)
+
 
 # ---------------------------------------------------------------------------
 # fetch_icon_hourly — happy path (European station)
@@ -568,3 +712,67 @@ class TestFetchIconHourlyPartialFailure:
             result = fetch_icon_hourly(MILAN_LAT, MILAN_LON)
 
         assert result == []
+
+    def test_nan_extracted_value_skips_hour_not_propagated(self):
+        """A non-finite value at the resolved grid cell must be skipped, not
+        turned into a bogus HourlyTemp via _kelvin_to_fahrenheit(nan)."""
+        import numpy as np
+
+        fake_path = Path("/fake/icon.grib2")
+        with (
+            patch("src.data.icon._resolve_icon_cycle", return_value=CYCLE_DT),
+            patch("src.data.grib_cache._get_cache_ttl_hours", return_value=6.0),
+            patch("src.data.grib_cache._get_cache_dir", return_value=Path(".grib_cache")),
+            patch("src.data.icon._resolve_icon_grid_index", return_value=0),
+            patch("src.data.icon._fetch_icon_grib", return_value=fake_path),
+            patch("src.data.icon._read_icon_value_array", return_value=np.array([float("nan")])),
+        ):
+            result = fetch_icon_hourly(MILAN_LAT, MILAN_LON)
+
+        assert result == []
+
+    def test_inf_extracted_value_skips_hour(self):
+        import numpy as np
+
+        fake_path = Path("/fake/icon.grib2")
+        with (
+            patch("src.data.icon._resolve_icon_cycle", return_value=CYCLE_DT),
+            patch("src.data.grib_cache._get_cache_ttl_hours", return_value=6.0),
+            patch("src.data.grib_cache._get_cache_dir", return_value=Path(".grib_cache")),
+            patch("src.data.icon._resolve_icon_grid_index", return_value=0),
+            patch("src.data.icon._fetch_icon_grib", return_value=fake_path),
+            patch("src.data.icon._read_icon_value_array", return_value=np.array([float("inf")])),
+        ):
+            result = fetch_icon_hourly(MILAN_LAT, MILAN_LON)
+
+        assert result == []
+
+    def test_nan_only_on_some_hours_returns_the_finite_ones(self):
+        """A mix of finite and non-finite values per hour: only the finite
+        ones should come through."""
+        import numpy as np
+
+        fake_path = Path("/fake/icon.grib2")
+
+        def _value_side_effect(path):
+            # keyed off the call count isn't available here, so vary by a
+            # module-level counter closure instead
+            _value_side_effect.calls += 1
+            return np.array([float("nan")]) if _value_side_effect.calls % 2 == 0 else np.array([293.15])
+
+        _value_side_effect.calls = 0
+
+        with (
+            patch("src.data.icon._resolve_icon_cycle", return_value=CYCLE_DT),
+            patch("src.data.grib_cache._get_cache_ttl_hours", return_value=6.0),
+            patch("src.data.grib_cache._get_cache_dir", return_value=Path(".grib_cache")),
+            patch("src.data.icon._resolve_icon_grid_index", return_value=0),
+            patch("src.data.icon._fetch_icon_grib", return_value=fake_path),
+            patch("src.data.icon._read_icon_value_array", side_effect=_value_side_effect),
+        ):
+            result = fetch_icon_hourly(MILAN_LAT, MILAN_LON)
+
+        # 24 hours, half finite (odd calls) half NaN (even calls) -> 12 results
+        assert len(result) == 12
+        for r in result:
+            assert abs(r.temp_f - 68.0) < 1e-6  # 293.15K -> 68F
