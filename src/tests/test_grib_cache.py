@@ -19,10 +19,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.data.grib_cache import (
+    HERBIE_SOURCE_PRIORITY,
     SUPPORTED_VARS,
     _cache_key,
     _cache_path,
     _evict_expired,
+    _fetch_grib_slice,
     _is_cache_valid,
     _get_cache_dir,
     _get_cache_ttl_hours,
@@ -241,3 +243,40 @@ class TestFetchHrrrField:
 
         assert result is not None
         assert 240.0 <= result <= 320.0
+
+
+# ---------------------------------------------------------------------------
+# _fetch_grib_slice — Herbie source priority (issue #1587)
+# ---------------------------------------------------------------------------
+
+class TestFetchGribSlicePriority:
+    """_fetch_grib_slice must construct Herbie with the azure-free priority list."""
+
+    def test_herbie_receives_priority_without_azure(self, tmp_path, monkeypatch):
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        expected_path = _cache_path(tmp_path, _cache_key("hrrr", "TMP_2m", CYCLE_DT, fxx=0))
+
+        def fake_download(*args, **kwargs):
+            # Simulate herbie writing the slice to disk and returning its path.
+            expected_path.write_bytes(b"fake")
+            return str(expected_path)
+
+        MockHerbie = MagicMock()
+        instance = MagicMock()
+        instance.download.side_effect = fake_download
+        MockHerbie.return_value = instance
+
+        fake_module = types.ModuleType("herbie")
+        fake_module.Herbie = MockHerbie
+        monkeypatch.setitem(sys.modules, "herbie", fake_module)
+
+        result = _fetch_grib_slice("hrrr", "TMP_2m", CYCLE_DT, 0, tmp_path, ttl_hours=6.0)
+
+        assert result == expected_path
+        assert MockHerbie.call_args_list, "Herbie was never constructed"
+        for c in MockHerbie.call_args_list:
+            assert c.kwargs.get("priority") == HERBIE_SOURCE_PRIORITY
+            assert "azure" not in (c.kwargs.get("priority") or [])
