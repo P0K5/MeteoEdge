@@ -148,6 +148,7 @@ from datetime import datetime, timedelta, timezone
 from src.config import STATIONS, STATION_TZ
 from src.data.db import Database
 from src.data.gefs import fetch_gefs_ensemble
+from src.data.icon import warm_icon_cache
 from src.data.nws import fetch_nws_with_spread, fetch_nws_forecast_high
 from src.data.open_meteo import (
     fetch_open_meteo_with_spread,
@@ -244,6 +245,60 @@ def _warm_gefs_cache(dry_run: bool = False) -> None:
     )
 
 
+# Issue #1588: the ICON-EU warm-up also gets its own larger budget. A cold
+# fetch_icon_hourly measured ~167s sequentially (24 T_2M downloads at
+# ~6.7s each, plus CLAT/CLON); warm_icon_cache does the same 26 downloads in
+# parallel (6 workers), which the #1588 PR measured as comfortably faster,
+# but the timeout here still needs headroom over the single-fetch budget.
+CAPTURE_ICON_WARMUP_TIMEOUT_SECONDS = float(
+    os.getenv("CAPTURE_ICON_WARMUP_TIMEOUT_SECONDS", "180")
+)
+
+
+def _warm_icon_cache(dry_run: bool = False) -> None:
+    """Pre-download the ICON-EU CLAT/CLON + 24 T_2M slices once per run (issue #1588).
+
+    **The bug this fixes.** A cold ``fetch_icon_hourly`` call downloads 26
+    files (CLAT, CLON, 24 T_2M forecast-hour slices) **sequentially** and
+    measured ~167s on the server -- well past
+    ``CAPTURE_FETCH_TIMEOUT_SECONDS`` (90s). Every run, the first EU
+    station's ICON fetch would time out; per ``_call_with_timeout``'s
+    documented behaviour, its abandoned worker thread is not killed and
+    keeps downloading in the background, so the next EU stations' fetches
+    can race it and re-request files that aren't cached yet -- the same
+    "first station pays for everyone" failure mode issue #895 fixed for
+    GEFS, just triggered by sequential-download wall time instead of
+    ensemble-member count.
+
+    Warming the shared cache once, in parallel, before the loop, means no
+    station pays the cold start. Failure here is non-fatal and unlogged
+    beyond a warning -- every station still attempts its own
+    ``fetch_icon_hourly`` fetch, so a failed or timed-out warm-up restores
+    exactly the previous (pre-warm-up) behaviour rather than skipping ICON.
+    """
+    if dry_run:
+        log.info("[capture] icon warm-up skipped (dry run)")
+        return
+    started = time.monotonic()
+    try:
+        fetched = _call_with_timeout(
+            warm_icon_cache,
+            _label="icon-warmup",
+            _timeout=CAPTURE_ICON_WARMUP_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        log.warning(
+            "[capture] icon cache warm-up failed after %.0fs: %s -- "
+            "per-station fetches will fall back to cold-start behaviour",
+            time.monotonic() - started, exc,
+        )
+        return
+    log.info(
+        "[capture] icon cache warmed: %d/26 files in %.0fs",
+        fetched or 0, time.monotonic() - started,
+    )
+
+
 def _call_with_timeout(func, *args, _label: str = "", _timeout: "float | None" = None,
                        **kwargs):
     """Call *func(*args, **kwargs)* with a hard wall-clock timeout.
@@ -324,6 +379,7 @@ def run_captures(db, *, dry_run: bool = False, force: bool = False) -> None:
     issued_at = datetime.now(timezone.utc).isoformat()
 
     _warm_gefs_cache(dry_run=dry_run)
+    _warm_icon_cache(dry_run=dry_run)
 
     for station, lat, lon, city, *_ in STATIONS:
         for day_offset, lead_hours in captures:

@@ -782,6 +782,58 @@ class TestGefsCacheWarmup:
         assert args[1] == pytest.approx(STATIONS[0][2])
 
 
+class TestIconCacheWarmup:
+    """A cold fetch_icon_hourly measured ~167s sequentially (24 T_2M
+    downloads at ~6.7s each, plus CLAT/CLON) -- comfortably past the 90s
+    per-fetch timeout. warm_icon_cache does the same 26 downloads in
+    parallel, once per run, before any station pays the cold start (#1588,
+    the same "first caller pays for everyone" failure mode issue #895 fixed
+    for GEFS)."""
+
+    def test_warmup_runs_before_the_station_loop(self):
+        """The whole point: the warm-up must precede station iteration, or
+        the first EU station still pays the cold start."""
+        calls: list[str] = []
+        with (
+            patch("src.scripts.capture_forecasts._warm_gefs_cache",
+                  side_effect=lambda **kw: calls.append("gefs-warmup")),
+            patch("src.scripts.capture_forecasts._warm_icon_cache",
+                  side_effect=lambda **kw: calls.append("icon-warmup")),
+            patch("src.scripts.capture_forecasts._capture_station",
+                  side_effect=lambda *a, **kw: calls.append("station")),
+        ):
+            run_captures(db=None, dry_run=True, force=True)
+        assert calls[:2] == ["gefs-warmup", "icon-warmup"], (
+            f"icon warm-up did not run before the station loop: {calls[:3]}"
+        )
+
+    def test_warmup_gets_a_larger_budget_than_a_per_station_fetch(self):
+        """A cold ICON fetch (~167s) is structurally slower than a single
+        per-station fetch; holding it to the same 90s timeout would
+        reproduce the #1588 bug even with the parallel warm-up in place."""
+        assert (capture_forecasts_module.CAPTURE_ICON_WARMUP_TIMEOUT_SECONDS
+                > capture_forecasts_module.CAPTURE_FETCH_TIMEOUT_SECONDS)
+
+    def test_warmup_failure_is_non_fatal(self):
+        """A failed/timed-out warm-up must restore previous behaviour, not
+        skip ICON -- every station still attempts its own fetch."""
+        with patch("src.scripts.capture_forecasts.warm_icon_cache",
+                   side_effect=TimeoutError("boom")):
+            capture_forecasts_module._warm_icon_cache(dry_run=False)  # must not raise
+
+    def test_warmup_skipped_on_dry_run(self):
+        with patch("src.scripts.capture_forecasts.warm_icon_cache") as mock_warm:
+            capture_forecasts_module._warm_icon_cache(dry_run=True)
+        mock_warm.assert_not_called()
+
+    def test_warmup_timeout_is_caught_and_logged(self):
+        with patch("src.scripts.capture_forecasts.warm_icon_cache",
+                   side_effect=lambda: time.sleep(5)):
+            with patch.object(capture_forecasts_module,
+                              "CAPTURE_ICON_WARMUP_TIMEOUT_SECONDS", 0.1):
+                capture_forecasts_module._warm_icon_cache(dry_run=False)  # must not raise
+
+
 class TestCallWithTimeoutBudget:
     def test_explicit_timeout_overrides_the_default(self):
         with pytest.raises(TimeoutError, match="exceeded 1s timeout"):
