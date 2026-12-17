@@ -268,6 +268,10 @@ class TestBuildRealOrderBook:
                    "fill_rate": 0.5, "n_trigger_ok": 4, "win_rate_filled": 0.6,
                    "n_filled_known": 3, "win_rate_unfilled": 0.2, "n_unfilled_known": 1,
                    "roi_at_displayed": -0.05},
+            "h6w_h4r": {"n": 5, "status": "collecting", "n_scored": 0, "boot": None,
+                        "worst_loss_per_stake": None, "worst_loss_per_stake_flat": None},
+            "h6w_h5": {"n": 3, "status": "collecting", "n_scored": 0, "boot": None,
+                       "worst_loss_per_stake": None, "worst_loss_per_stake_flat": None},
         })
         lines, flags = dhr._build_real_order_book(None, NOW)
         text = "\n".join(lines)

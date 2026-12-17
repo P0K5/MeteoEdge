@@ -1,6 +1,7 @@
 """Tests for the H4-R/H5 additions to src/scripts/favourite_rule_eval.py
 (issue #1584, implementing #1545's "Amendment 2026-12-14T19:09:07Z: H4-R
-and H5").
+and H5"), plus H6-W stake-weighted variants (issue #1589, implementing
+#1545's "Amendment 2026-12-16T08:13:23Z: H6-W").
 
 Covers the acceptance criteria's three groups:
 - H4-R: not-fillable exclusion (book not 'ok', or best ask > 97c); payoff
@@ -10,6 +11,8 @@ Covers the acceptance criteria's three groups:
   fee; fill-rate and adverse-selection numbers.
 - Verdicts: first-N selection by first-qualifying time at 1,000 and 2,000;
   ELIGIBLE/DROP/CONTINUE branches.
+- H6-W: stake-weighted variants, applied to the same rows as the flat parents,
+  with per-row weights looked up from ask_cents bands.
 
 Nothing here touches ``evaluate()``, ``section()``, or any other
 pre-existing favourite_rule_eval.py output -- see test_favourite_rule_eval.py
@@ -24,16 +27,21 @@ from src.scripts.favourite_rule_eval import (
     H4R_H5_CHECKPOINT_N,
     H4R_H5_FINAL_N,
     H4R_H5_FIRST_READ_N,
+    H6W_STAKE_WEIGHTS,
     T0_R,
     _h4r_h5_fillable_ask_cents,
     _h4r_h5_best_ask_price,
     _h5_fill_for_entry,
+    clustered_bootstrap,
     evaluate_h4r_h5,
     fee_fraction,
     h4r_h5_verdict,
+    h6w_verdict,
+    h6w_weight,
     load_h4r_h5_snapshots,
     score_h4r_entries,
     score_h5_entries,
+    worst_station_day_loss_per_stake,
 )
 
 
