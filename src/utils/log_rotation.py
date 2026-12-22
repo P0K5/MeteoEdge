@@ -295,8 +295,18 @@ def iter_rotated_jsonl(base: Path, include_compressed: bool = True) -> Iterator[
     if not sources:
         return
     for path in sources:
-        is_gz = path.suffix == ".gz"
-        yield from _read_jsonl_file(path, is_gz=is_gz)
+        yield from read_jsonl_source(path)
+
+
+def read_jsonl_source(path: Path) -> Iterator[dict]:
+    """Yield JSON records from a single rotated/legacy source file.
+
+    Transparently decompresses ``.gz`` files based on *path*'s suffix. Used
+    by per-file memoized callers (issue #1593) that parse one source file at
+    a time instead of re-reading the whole multi-file history on every call.
+    """
+    is_gz = path.suffix == ".gz"
+    yield from _read_jsonl_file(path, is_gz=is_gz)
 
 
 def _read_jsonl_file(path: Path, is_gz: bool) -> Iterator[dict]:

@@ -81,7 +81,7 @@ from src.execution.live_trader import LiveTrader
 from src.model.emos_mode import copy_shadow_to_primary
 from src.execution.order_manager import order_manager
 from src.dashboard.data import read_jsonl, load_live_trades, load_snapshots, load_position_snapshots
-from src.utils.log_rotation import iter_rotated_jsonl, rotated_sources
+from src.utils.log_rotation import iter_rotated_jsonl, rotated_sources, resolve_current, read_jsonl_source
 
 _db = Database()
 
@@ -156,18 +156,109 @@ def _jsonl_cache_get(path: "Path | str", parse_fn):
         return data
 
 
-def _jsonl_cache_get_rotated(base: "Path", parse_fn):
+@dataclass
+class _JsonlFileCache:
+    """Per-file memoized parse result, keyed by (path, mtime, size).
+
+    A rotated/dated source file is immutable once log rotation has moved
+    past it — it is parsed at most once, ever, and the cached result is kept
+    for the life of the process.  The live (currently-appended) file is the
+    only one revalidated against mtime/size on every call (issue #1593).
+    """
+    mtime: float = 0.0
+    size: int = 0
+    data: Any = dc_field(default_factory=lambda: None)
+    lock: threading.Lock = dc_field(default_factory=threading.Lock)
+
+
+_JSONL_FILE_CACHES: dict[str, _JsonlFileCache] = {}
+_JSONL_FILE_CACHES_LOCK = threading.Lock()
+
+
+def _parse_rotated_file_cached(path: "Path", parse_fn, mtime: float, size: int, immutable: bool) -> Any:
+    """Return parse_fn's result for a single source file, memoized per-file.
+
+    When *immutable* is True and a cached result already exists, it is
+    returned unconditionally — a rotated file's content never changes once
+    rotation has moved past it, so no mtime/size check is even needed.  The
+    live file (*immutable=False*) is re-parsed whenever *mtime*/*size* differ
+    from what's cached.
+    """
+    key = str(path)
+    with _JSONL_FILE_CACHES_LOCK:
+        entry = _JSONL_FILE_CACHES.get(key)
+        if entry is None:
+            entry = _JsonlFileCache()
+            _JSONL_FILE_CACHES[key] = entry
+
+    with entry.lock:
+        if immutable and entry.data is not None:
+            return entry.data
+        if entry.mtime == mtime and entry.size == size and entry.data is not None:
+            return entry.data
+        data = parse_fn(read_jsonl_source(path))
+        entry.mtime = mtime
+        entry.size = size
+        entry.data = data
+        return data
+
+
+def _combine_last_wins(parts: "list[dict]") -> dict:
+    """Combine per-file dict contributions: later files' keys overwrite earlier ones.
+
+    Reproduces the original single-pass semantics of _parse_snapshots /
+    _parse_position_snap_probs, which iterate chronologically and overwrite
+    to build a "latest value per key" dict.
+    """
+    result: dict = {}
+    for part in parts:
+        result.update(part)
+    return result
+
+
+def _combine_live_trades(parts: "list[tuple[dict, list, list]]") -> "tuple[dict, list, list]":
+    """Combine per-file (enrichment, stopped, settled) contributions.
+
+    enrichment: last filled record per asset_id wins across the *entire*
+    history — later files' entries overwrite earlier ones for the same key.
+    stopped / settled: full concatenation across all files in file order,
+    never truncated to a recent window (see issue #1593).
+    """
+    enrichment: dict = {}
+    stopped: list = []
+    settled: list = []
+    for part_enrichment, part_stopped, part_settled in parts:
+        enrichment.update(part_enrichment)
+        stopped.extend(part_stopped)
+        settled.extend(part_settled)
+    return enrichment, stopped, settled
+
+
+def _jsonl_cache_get_rotated(base: "Path", parse_fn, combine_fn=_combine_last_wins):
     """Cache wrapper for a multi-file (rotated) JSONL source.
 
     Reads via the rotation helpers so the legacy plain file AND every dated
-    .jsonl / .jsonl.gz are considered.  Cache key is the combined max-mtime
-    plus total size across all source files — re-parses when ANY source
-    changes.
+    .jsonl / .jsonl.gz are considered.  The outer per-base cache entry below
+    is unchanged from before this fix: its key is the combined max-mtime
+    plus total size across all source files, so a call is free (no stat
+    even needed beyond the sweep below) when nothing has changed.
+
+    What changed (issue #1593) is what happens on a cache MISS: instead of
+    re-parsing the entire historical corpus from scratch, each source file's
+    contribution is parsed via the per-file cache (`_parse_rotated_file_cached`)
+    — rotated/dated files are parsed at most once, ever; only the live file
+    is re-parsed — and the per-file results are combined in file order
+    (oldest first) with *combine_fn* to reproduce the exact value callers got
+    before this change.
 
     Args:
         base: The bare (legacy) path; rotation helpers expand it to all sources.
-        parse_fn: Callable(iter_records) → data.  Receives an iterator that
-            yields parsed JSON dicts in chronological order across all sources.
+        parse_fn: Callable(iter_records) → data, run over ONE file's records
+            at a time (each of the three existing parse_fns already works
+            generically over any iterable of record dicts).
+        combine_fn: Callable(list[data]) → data, combining per-file results
+            (oldest-to-newest) into the final value.  Defaults to "later
+            file's keys win" dict merge, used by the two prob-map callers.
     """
     key = f"rotated::{base}"
     with _JSONL_CACHES_LOCK:
@@ -177,15 +268,19 @@ def _jsonl_cache_get_rotated(base: "Path", parse_fn):
 
     sources = rotated_sources(base)
     if not sources:
-        return parse_fn(iter([]))
+        return combine_fn([])
+
+    live_path = resolve_current(base)
 
     max_mtime = 0.0
     total_size = 0
+    stats: dict[Path, tuple[float, int]] = {}
     for p in sources:
         try:
             st = os.stat(p)
         except OSError:
             continue
+        stats[p] = (st.st_mtime, st.st_size)
         if st.st_mtime > max_mtime:
             max_mtime = st.st_mtime
         total_size += st.st_size
@@ -195,7 +290,14 @@ def _jsonl_cache_get_rotated(base: "Path", parse_fn):
                 and entry.size == total_size
                 and entry.data is not None):
             return entry.data
-        data = parse_fn(iter_rotated_jsonl(base))
+
+        parts = [
+            _parse_rotated_file_cached(
+                p, parse_fn, *stats.get(p, (0.0, 0)), immutable=(p != live_path),
+            )
+            for p in sources
+        ]
+        data = combine_fn(parts)
         entry.mtime = max_mtime
         entry.size = total_size
         entry.data = data
@@ -756,7 +858,7 @@ def _cached_live_trades() -> "tuple[dict, list, list]":
     file + dated .jsonl / .jsonl.gz) and re-parses whenever any source's
     mtime or size changes.
     """
-    return _jsonl_cache_get_rotated(LIVE_TRADES_JSONL, _parse_live_trades)
+    return _jsonl_cache_get_rotated(LIVE_TRADES_JSONL, _parse_live_trades, combine_fn=_combine_live_trades)
 
 
 def _trades_file_enrichment() -> dict[str, dict]:

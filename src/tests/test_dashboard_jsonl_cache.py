@@ -7,6 +7,10 @@ Covers:
 - _trades_file_enrichment(), _stopped_positions(), _settled_jsonl_positions():
   each returns the correct slice of the cached result
 - NWS per-request deduplication in _positions_from_wallet()
+- Per-file memoization of rotated sources (issue #1593): a rotated/dated
+  file is parsed at most once for the life of the process; only the live
+  file is re-parsed; combining reproduces the pre-fix single-pass output
+  exactly for all three callers.
 """
 from __future__ import annotations
 
@@ -14,6 +18,7 @@ import json
 import os
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch, call
@@ -24,14 +29,20 @@ from src.dashboard.api import (
     _jsonl_cache_get,
     _JSONL_CACHES,
     _JSONL_CACHES_LOCK,
+    _JSONL_FILE_CACHES,
+    _JSONL_FILE_CACHES_LOCK,
     _parse_live_trades,
+    _parse_snapshots,
+    _parse_position_snap_probs,
     _cached_live_trades,
+    _latest_model_probs,
+    _latest_position_snap_probs,
     _trades_file_enrichment,
     _stopped_positions,
     _settled_jsonl_positions,
     ClosedPositionOut,
 )
-from src.utils.log_rotation import iter_rotated_jsonl
+from src.utils.log_rotation import iter_rotated_jsonl, read_jsonl_source
 
 
 # ---------------------------------------------------------------------------
@@ -432,3 +443,229 @@ class TestNwsPerRequestDeduplication:
         _nws_for_question(q2)
 
         assert len(nws_calls) == 2, f"Expected 2 NWS calls (one per city), got {len(nws_calls)}"
+
+
+# ---------------------------------------------------------------------------
+# Per-file memoization of rotated sources (issue #1593)
+# ---------------------------------------------------------------------------
+
+def _dated(base: Path, date_str: str) -> Path:
+    """Build the dated-variant path for *base*, matching log_rotation's naming."""
+    return base.parent / f"{base.stem}.{date_str}{base.suffix}"
+
+
+def _make_snapshot_record(station: str, bl: float, bh: float, p_yes: float, ts: str) -> dict:
+    return {"station": station, "bracket_low": bl, "bracket_high": bh, "p_yes": p_yes, "ts": ts}
+
+
+def _make_position_snap_record(station: str, bl: float, bh: float, p_yes_now: float, ts: str, side: str = "NO") -> dict:
+    return {"station": station, "bracket_low": bl, "bracket_high": bh, "p_yes_now": p_yes_now, "ts": ts, "side": side}
+
+
+def _clear_rotated_caches(*paths: Path) -> None:
+    """Clear both the outer (per-base) and per-file caches touched by a test.
+
+    tmp_path already makes cache keys unique per test, but clearing
+    defensively keeps tests independent of ordering/leftover state.
+    """
+    with _JSONL_CACHES_LOCK:
+        for key in list(_JSONL_CACHES.keys()):
+            if key.startswith("rotated::") and any(str(p) in key for p in paths):
+                _JSONL_CACHES.pop(key, None)
+    with _JSONL_FILE_CACHES_LOCK:
+        for p in paths:
+            _JSONL_FILE_CACHES.pop(str(p), None)
+
+
+class TestPerFileMemoization:
+    """Rotated/dated files must be parsed at most once; only the live file
+    is re-parsed when it changes (issue #1593)."""
+
+    def _spy_read_jsonl_source(self):
+        """Return (spy_fn, calls_by_path) — a counting wrapper around the real reader."""
+        calls_by_path: dict[str, int] = {}
+
+        def spy(path):
+            calls_by_path[str(path)] = calls_by_path.get(str(path), 0) + 1
+            return read_jsonl_source(path)
+
+        return spy, calls_by_path
+
+    def test_appending_live_file_reparses_only_live_file(self, tmp_path):
+        """With N rotated files already warmed, appending only to the live file
+        re-parses the live file but zero of the N rotated files.
+
+        Uses real dated filenames (today/yesterday/day-before) so the live
+        file is identified exactly as production does — via
+        resolve_current() / rotated_sources() — with no patching of the
+        live-file detection itself.
+        """
+        today = datetime.now(timezone.utc).date()
+        base = tmp_path / "snapshots.jsonl"
+        rotated_a = _dated(base, (today - timedelta(days=2)).isoformat())
+        rotated_b = _dated(base, (today - timedelta(days=1)).isoformat())
+        live_file = _dated(base, today.isoformat())
+        _write_jsonl(rotated_a, [_make_snapshot_record("KATL", 70.0, 72.0, 0.3, "ts-a")])
+        _write_jsonl(rotated_b, [_make_snapshot_record("KATL", 70.0, 72.0, 0.4, "ts-b")])
+        _write_jsonl(live_file, [_make_snapshot_record("KORD", 60.0, 62.0, 0.5, "ts-c")])
+
+        _clear_rotated_caches(base, rotated_a, rotated_b, live_file)
+
+        spy, calls_by_path = self._spy_read_jsonl_source()
+        with patch("src.dashboard.api.SNAPSHOTS_JSONL", base), \
+             patch("src.dashboard.api.read_jsonl_source", side_effect=spy):
+            _latest_model_probs()  # warm cache: all 3 files parsed once
+            assert calls_by_path.get(str(rotated_a)) == 1
+            assert calls_by_path.get(str(rotated_b)) == 1
+            assert calls_by_path.get(str(live_file)) == 1
+
+            # Append a row to the live file only — mtime/size change.
+            time.sleep(0.01)
+            with open(live_file, "a") as f:
+                f.write(json.dumps(_make_snapshot_record("KORD", 60.0, 62.0, 0.6, "ts-d")) + "\n")
+
+            result = _latest_model_probs()
+
+        # Live file re-parsed; rotated files untouched (still exactly 1 call each).
+        assert calls_by_path[str(live_file)] == 2
+        assert calls_by_path[str(rotated_a)] == 1, "rotated file A must not be re-parsed"
+        assert calls_by_path[str(rotated_b)] == 1, "rotated file B must not be re-parsed"
+        # And the combined result reflects the newly appended row.
+        assert result[("KORD", 60.0, 62.0)] == (0.6, "ts-d")
+
+    def test_rotated_out_file_never_reparsed_after_new_rotation(self, tmp_path):
+        """A file that was the 'live' file on a prior call, once superseded by a
+        new rotation, is cached from when it was live and never re-parsed again —
+        even if its on-disk content is (hypothetically) touched afterwards."""
+        base = tmp_path / "snapshots.jsonl"
+        file_a = _dated(base, "2026-02-01")  # live on call #1
+        file_b = _dated(base, "2026-01-31")  # already rotated on call #1
+        _write_jsonl(file_b, [_make_snapshot_record("KATL", 70.0, 72.0, 0.3, "2026-01-31T00:00:00+00:00")])
+        _write_jsonl(file_a, [_make_snapshot_record("KATL", 70.0, 72.0, 0.35, "2026-02-01T00:00:00+00:00")])
+
+        _clear_rotated_caches(base, file_a, file_b)
+
+        spy, calls_by_path = self._spy_read_jsonl_source()
+        with patch("src.dashboard.api.SNAPSHOTS_JSONL", base), \
+             patch("src.dashboard.api.read_jsonl_source", side_effect=spy):
+            with patch("src.dashboard.api.resolve_current", return_value=file_a):
+                _latest_model_probs()
+            assert calls_by_path.get(str(file_a)) == 1
+            assert calls_by_path.get(str(file_b)) == 1
+
+            # Simulate a new rotation: file_a is rotated out, a fresh file_c
+            # becomes live. Mutate file_a's content/mtime to prove it is skipped
+            # purely because it's now classified immutable — not because its
+            # mtime/size happen to be unchanged.
+            time.sleep(0.01)
+            file_a.write_text(file_a.read_text() + json.dumps(
+                _make_snapshot_record("KATL", 70.0, 72.0, 0.99, "2026-02-01T23:00:00+00:00")) + "\n")
+            file_c = _dated(base, "2026-02-02")
+            _write_jsonl(file_c, [_make_snapshot_record("KATL", 70.0, 72.0, 0.4, "2026-02-02T00:00:00+00:00")])
+
+            with patch("src.dashboard.api.resolve_current", return_value=file_c):
+                result = _latest_model_probs()
+
+        assert calls_by_path[str(file_a)] == 1, "file_a must not be re-parsed once rotated out"
+        assert calls_by_path[str(file_b)] == 1, "file_b (already rotated) must stay cached"
+        assert calls_by_path.get(str(file_c)) == 1, "file_c (now live) must be parsed once"
+        # file_a's mutation after rotation is correctly ignored (stale cache kept).
+        assert result[("KATL", 70.0, 72.0)] == (0.4, "2026-02-02T00:00:00+00:00")
+
+    def test_combine_matches_reference_for_all_three_callers(self, tmp_path):
+        """Combining per-file results reproduces exactly what a single-pass
+        parse over the full concatenated history would produce, for all three
+        rotated-cache callers."""
+        # --- snapshots ---
+        snap_base = tmp_path / "snapshots.jsonl"
+        snap_a = _dated(snap_base, "2026-03-01")
+        snap_b = _dated(snap_base, "2026-03-02")
+        _write_jsonl(snap_a, [
+            _make_snapshot_record("KATL", 70.0, 72.0, 0.3, "2026-03-01T00:00:00+00:00"),
+            _make_snapshot_record("KORD", 60.0, 62.0, 0.2, "2026-03-01T01:00:00+00:00"),
+        ])
+        _write_jsonl(snap_b, [
+            _make_snapshot_record("KATL", 70.0, 72.0, 0.45, "2026-03-02T00:00:00+00:00"),  # overrides snap_a
+        ])
+        reference_snap = _parse_snapshots(iter_rotated_jsonl(snap_base))
+
+        # --- position snapshots ---
+        pos_base = tmp_path / "position_snapshots.jsonl"
+        pos_a = _dated(pos_base, "2026-03-01")
+        pos_b = _dated(pos_base, "2026-03-02")
+        _write_jsonl(pos_a, [
+            _make_position_snap_record("KATL", 70.0, 72.0, 0.31, "2026-03-01T00:00:00+00:00", side="NO"),
+        ])
+        _write_jsonl(pos_b, [
+            _make_position_snap_record("KATL", 70.0, 72.0, 0.46, "2026-03-02T00:00:00+00:00", side="NO"),  # overrides pos_a
+            _make_position_snap_record("KORD", 60.0, 62.0, 0.12, "2026-03-02T01:00:00+00:00", side="YES"),
+        ])
+        reference_pos = _parse_position_snap_probs(iter_rotated_jsonl(pos_base))
+
+        # --- live trades ---
+        lt_base = tmp_path / "live_trades.jsonl"
+        lt_a = _dated(lt_base, "2026-03-01")
+        lt_b = _dated(lt_base, "2026-03-02")
+        _write_jsonl(lt_a, [
+            _make_filled_record("tok-A"),
+            _make_filled_record("tok-B", pnl=0.5),
+            _make_sold_record("tok-C"),
+        ])
+        _write_jsonl(lt_b, [
+            _make_filled_record("tok-A", pnl=-0.2),  # overrides tok-A enrichment, adds to settled
+            _make_sold_record("tok-D", trigger="take_profit@85c"),
+        ])
+        reference_lt = _parse_live_trades(iter_rotated_jsonl(lt_base))
+
+        _clear_rotated_caches(snap_base, snap_a, snap_b, pos_base, pos_a, pos_b, lt_base, lt_a, lt_b)
+
+        with patch("src.dashboard.api.SNAPSHOTS_JSONL", snap_base), \
+             patch("src.dashboard.api.POSITION_SNAPSHOTS_JSONL", pos_base), \
+             patch("src.dashboard.api.LIVE_TRADES_JSONL", lt_base):
+            actual_snap = _latest_model_probs()
+            actual_pos = _latest_position_snap_probs()
+            actual_lt = _cached_live_trades()
+
+        assert actual_snap == reference_snap
+        assert actual_pos == reference_pos
+        assert actual_lt == reference_lt
+
+    def test_live_trades_enrichment_last_wins_and_full_history_concatenation(self, tmp_path):
+        """_cached_live_trades()'s enrichment ('last write wins' across the
+        entire history) and stopped/settled lists (full concatenation, never
+        truncated) are byte-for-byte identical to the pre-fix single-pass output
+        on a realistic multi-file fixture."""
+        lt_base = tmp_path / "live_trades.jsonl"
+        lt_a = _dated(lt_base, "2026-04-01")
+        lt_b = _dated(lt_base, "2026-04-02")
+        lt_c = _dated(lt_base, "2026-04-03")
+
+        _write_jsonl(lt_a, [
+            _make_filled_record("tok-A"),
+            _make_filled_record("tok-B", pnl=1.0),
+            _make_sold_record("tok-E", trigger="manual@50c"),
+        ])
+        _write_jsonl(lt_b, [
+            _make_filled_record("tok-A", pnl=0.1),       # tok-A: enrichment should now reflect this record
+            _make_sold_record("tok-F", trigger="stop_loss@40c"),
+        ])
+        _write_jsonl(lt_c, [
+            _make_filled_record("tok-A", pnl=0.2),        # tok-A again — latest (lt_c) must win
+            _make_filled_record("tok-G"),
+        ])
+
+        reference = _parse_live_trades(iter_rotated_jsonl(lt_base))
+        ref_enrichment, ref_stopped, ref_settled = reference
+
+        _clear_rotated_caches(lt_base, lt_a, lt_b, lt_c)
+        with patch("src.dashboard.api.LIVE_TRADES_JSONL", lt_base):
+            enrichment, stopped, settled = _cached_live_trades()
+
+        # "Last write wins" — tok-A's enrichment record must come from lt_c (pnl=0.2).
+        assert enrichment["tok-A"]["pnl"] == pytest.approx(0.2)
+        assert enrichment == ref_enrichment
+        # Full concatenation across all 3 files — nothing truncated.
+        assert len(stopped) == 2
+        assert len(settled) == 3
+        assert stopped == ref_stopped
+        assert settled == ref_settled
