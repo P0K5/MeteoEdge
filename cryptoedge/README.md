@@ -84,6 +84,10 @@ python -m cryptoedge.resolve --db data/cryptoedge.db
 
 # once enough data has accrued -- see the pre-registration first
 python -m cryptoedge.encompass --db data/cryptoedge.db --asset btc --window 5m
+
+# CF1 -- pre-registered favourite-at-the-real-ask test (issue #1598); opens
+# the DB read-only and refuses to print a verdict below the power bar
+python -m cryptoedge.favourite_eval --db data/cryptoedge.db
 ```
 
 ## Health check
@@ -116,3 +120,17 @@ the stall visible.
 only. As with M3, an underpowered look is not a verdict in either direction, and
 looking twice inflates the false-positive rate. Fix the population, the split and
 the bar **before** the first powered run.
+
+## CF1 — pre-registered favourite rule at the real ask (issue #1598)
+
+`favourite_eval.py` tests whether buying the window's favourite side when its
+real ask sits in `[0.80, 0.97]` — no model, just the book — clears a bar
+**fixed before anyone looked at favourite-side outcomes** (`T0_CF =
+2026-12-26T09:22:39Z`; the issue body is the pre-registration, not this file).
+It evaluates only windows whose `window_end_ms` is after `T0_CF`, opens the DB
+read-only (`file:...?mode=ro`), and streams one bounded query per asset
+(`quotes` JOIN `resolutions`, ordered by `slug, poll_ts`) — the DB is 6.2 GB
+and is never loaded whole. It refuses to print a verdict below 1,000 primary
+(BTC) traded windows, printing progress only. Run it only per the
+pre-registration's "one look" rule; the verdict, when run, is recorded by the
+PM in `cryptoedge/OUTCOME_CF1.md`, not here.
