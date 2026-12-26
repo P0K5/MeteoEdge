@@ -853,6 +853,16 @@ H4R_H5_FINAL_N = 2000
 #: registration."
 H6W_STAKE_WEIGHTS = ((80, 84, 0.5), (85, 89, 1.0), (90, 94, 1.5), (95, 97, 2.0))
 
+#: T0 for the H4-RE amendment (issue #1597, amendment 2026-12-26T09:22:39Z):
+#: H4-RE is H4-R restricted to triggers >= T0_RE with minutes_to_settlement >= 960.
+#: See issue #1545's H4-RE amendment for the full specification.
+T0_RE = "2026-12-26T09:22:39+00:00"
+
+#: H4-RE early-entry minimum minutes to settlement (issue #1597, amendment 2026-12-26).
+#: Triggers are traded only if minutes_to_settlement >= 960 at the trigger poll.
+#: See issue #1545's H4-RE amendment ("No re-tuning of the 960-minute threshold").
+H4RE_MIN_MINUTES_TO_SETTLEMENT = 960
+
 #: Fields ``load_h4r_h5_snapshots`` keeps per row (issue #1584's own list):
 #: ts/ticker/station/settlement-date, the displayed yes_ask/no_ask, each
 #: side's book status, and minutes_to_settlement (H5's resting-fill expiry
@@ -1373,7 +1383,7 @@ def evaluate_h4r_h5(
     n_resamples: int = 10_000,
 ) -> dict:
     """Load -> trigger (Rule A, reused) -> score H4-R (primary 80-97c,
-    secondary 90-97c) and H5 -> verdict each, per the amendment.
+    secondary 90-97c), H4-RE (early-entry), and H5 -> verdict each, per the amendments.
 
     Loads a 7-day LOOKBACK before *since* (same fix as #1572/PR #1573 for
     H4 itself): a market's TRUE first-qualifying poll can sit just before
@@ -1386,10 +1396,13 @@ def evaluate_h4r_h5(
     from the full lookback-inclusive stream too, though it only ever
     looks FORWARD from a (now-filtered, so already >= *since*) trigger.
 
-    Returns ``{"since", "until", "h4r_primary", "h4r_secondary", "h5",
+    Returns ``{"since", "until", "h4r_primary", "h4r_secondary", "h4re", "h5",
     "h6w_h4r", "h6w_h5"}``.
     - ``h4r_primary``/``h4r_secondary``: add ``n_not_fillable``/``n_entries``
       to ``h4r_h5_verdict``'s own dict.
+    - ``h4re``: H4-R restricted to triggers >= T0_RE with minutes_to_settlement >= 960
+      (issue #1597). Adds ``n_not_fillable``, ``n_entries``, and ``n_not_early``
+      (entries dropped by the early filter).
     - ``h5``: adds ``score_h5_entries``'s diagnostics (fill rate, win rate
       filled/unfilled, ROI at displayed).
     - ``h6w_h4r``/``h6w_h5``: stake-weighted variants (issue #1545 amendment
@@ -1420,6 +1433,36 @@ def evaluate_h4r_h5(
     )
     h5_rows, h5_diagnostics = score_h5_entries(entries, rows_by_ticker, outcomes)
 
+    # H4-RE: H4-R restricted to triggers >= T0_RE with minutes_to_settlement >= 960
+    # (issue #1597, amendment 2026-12-26T09:22:39Z). Filter entries to those with
+    # ts >= T0_RE and whose trigger snapshot has minutes_to_settlement >= 960.
+    h4re_entries = []
+    n_h4re_not_early = 0  # entries dropped by the early filter
+    h4re_t0_dt = _parse_ts(T0_RE)
+    for e in entries:
+        entry_ts = _parse_ts(e.get("ts"))
+        # Check if entry is at or after T0_RE
+        if entry_ts is None or entry_ts < h4re_t0_dt:
+            n_h4re_not_early += 1
+            continue
+        # Check if trigger snapshot has minutes_to_settlement >= 960
+        trigger_row = row_by_key.get((e.get("ticker"), e.get("ts")))
+        mins_to_settlement = trigger_row.get("minutes_to_settlement") if trigger_row else None
+        if mins_to_settlement is None or mins_to_settlement < H4RE_MIN_MINUTES_TO_SETTLEMENT:
+            n_h4re_not_early += 1
+            continue
+        h4re_entries.append(e)
+
+    h4re_rows, n_h4re_not_fillable = score_h4r_entries(
+        h4re_entries, row_by_key, outcomes, fee_rate=fee_rate
+    )
+    h4re_verdict = h4r_h5_verdict(h4re_rows, n_resamples=n_resamples)
+    h4re = {
+        **h4re_verdict,
+        "n_not_fillable": n_h4re_not_fillable, "n_entries": len(h4re_entries),
+        "n_not_early": n_h4re_not_early,
+    }
+
     h4r_primary_verdict = h4r_h5_verdict(h4r_rows, n_resamples=n_resamples)
     h4r_primary = {
         **h4r_primary_verdict,
@@ -1448,7 +1491,7 @@ def evaluate_h4r_h5(
     return {
         "since": since, "until": until,
         "h4r_primary": h4r_primary, "h4r_secondary": h4r_secondary, "h5": h5,
-        "h6w_h4r": h6w_h4r, "h6w_h5": h6w_h5,
+        "h4re": h4re, "h6w_h4r": h6w_h4r, "h6w_h5": h6w_h5,
     }
 
 
