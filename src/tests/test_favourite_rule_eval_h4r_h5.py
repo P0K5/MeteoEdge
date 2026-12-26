@@ -27,8 +27,10 @@ from src.scripts.favourite_rule_eval import (
     H4R_H5_CHECKPOINT_N,
     H4R_H5_FINAL_N,
     H4R_H5_FIRST_READ_N,
+    H4RE_MIN_MINUTES_TO_SETTLEMENT,
     H6W_STAKE_WEIGHTS,
     T0_R,
+    T0_RE,
     _h4r_h5_fillable_ask_cents,
     _h4r_h5_best_ask_price,
     _h5_fill_for_entry,
@@ -510,3 +512,128 @@ class TestLookbackExcludesTrueFirstQualifyingBeforeSince:
         result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
         assert result["h4r_primary"]["n_entries"] == 0
         assert result["h5"]["n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# H4-RE: early-entry filter (issue #1597, amendment 2026-12-26T09:22:39Z)
+# H4-RE is H4-R restricted to triggers >= T0_RE with minutes_to_settlement >= 960
+# ---------------------------------------------------------------------------
+
+class TestH4REEarlyEntryFilter:
+    def test_h4re_trigger_at_960_minutes_counts(self, tmp_path, monkeypatch):
+        """A trigger with exactly 960 minutes to settlement counts for H4-RE."""
+        base = tmp_path / "snapshots.jsonl"
+        rows = [
+            # Trigger at T0_RE with 960 minutes to settlement (exactly the threshold).
+            {"ts": T0_RE, "direction": "high", "ticker": "A", "station": "KORD",
+             "date": "2026-12-26", "yes_ask": 15, "no_ask": 85,
+             "no_book_status": "ok", "no_ask_levels": [{"price": 0.86, "size": 5}],
+             "minutes_to_settlement": 960},
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "src.scripts.favourite_rule_eval.load_outcomes",
+            lambda tickers, db_path=None, gamma_cache_path=None: {"A": False},
+        )
+        result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
+        assert result["h4re"]["n_entries"] == 1  # Should be included
+        assert result["h4re"]["n"] == 1          # Should be counted
+
+    def test_h4re_trigger_at_959_minutes_does_not_count(self, tmp_path, monkeypatch):
+        """A trigger with 959 minutes to settlement is below the threshold and excluded."""
+        base = tmp_path / "snapshots.jsonl"
+        rows = [
+            # Trigger at T0_RE with 959 minutes to settlement (below the 960 threshold).
+            {"ts": T0_RE, "direction": "high", "ticker": "A", "station": "KORD",
+             "date": "2026-12-26", "yes_ask": 15, "no_ask": 85,
+             "no_book_status": "ok", "no_ask_levels": [{"price": 0.86, "size": 5}],
+             "minutes_to_settlement": 959},
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "src.scripts.favourite_rule_eval.load_outcomes",
+            lambda tickers, db_path=None, gamma_cache_path=None: {"A": False},
+        )
+        result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
+        assert result["h4re"]["n_entries"] == 0  # Should be excluded by early filter
+        assert result["h4re"]["n_before_t0"] == 0  # No pre-T0_RE entries
+        assert result["h4re"]["n_not_early"] == 1  # Counted as dropped by early filter
+
+    def test_h4re_trigger_with_none_minutes_does_not_count(self, tmp_path, monkeypatch):
+        """A trigger with None minutes_to_settlement is excluded."""
+        base = tmp_path / "snapshots.jsonl"
+        rows = [
+            # Trigger at T0_RE with None minutes_to_settlement.
+            {"ts": T0_RE, "direction": "high", "ticker": "A", "station": "KORD",
+             "date": "2026-12-26", "yes_ask": 15, "no_ask": 85,
+             "no_book_status": "ok", "no_ask_levels": [{"price": 0.86, "size": 5}],
+             "minutes_to_settlement": None},
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "src.scripts.favourite_rule_eval.load_outcomes",
+            lambda tickers, db_path=None, gamma_cache_path=None: {"A": False},
+        )
+        result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
+        assert result["h4re"]["n_entries"] == 0  # Should be excluded
+        assert result["h4re"]["n_before_t0"] == 0  # No pre-T0_RE entries
+        assert result["h4re"]["n_not_early"] == 1  # Counted as dropped by early filter
+
+    def test_h4re_trigger_before_t0_re_excluded_even_with_early_minutes(
+        self, tmp_path, monkeypatch
+    ):
+        """A trigger before T0_RE is excluded even if it has >= 960 minutes_to_settlement."""
+        base = tmp_path / "snapshots.jsonl"
+        rows = [
+            # Trigger BEFORE T0_RE but with 1000 minutes to settlement.
+            {"ts": "2026-12-26T08:00:00+00:00", "direction": "high",
+             "ticker": "A", "station": "KORD", "date": "2026-12-26",
+             "yes_ask": 15, "no_ask": 85,
+             "no_book_status": "ok", "no_ask_levels": [{"price": 0.86, "size": 5}],
+             "minutes_to_settlement": 1000},
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "src.scripts.favourite_rule_eval.load_outcomes",
+            lambda tickers, db_path=None, gamma_cache_path=None: {"A": False},
+        )
+        result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
+        assert result["h4re"]["n_entries"] == 0  # Should be excluded
+        assert result["h4re"]["n_before_t0"] == 1  # Counted as before T0_RE
+        assert result["h4re"]["n_not_early"] == 0  # None in the not-early category
+
+    def test_h4re_no_substitution_rule(self, tmp_path, monkeypatch):
+        """H4-RE uses only the trigger poll's minutes_to_settlement; no substitution.
+
+        A market's first-qualifying poll is a later poll with < 960 minutes out,
+        even though an earlier poll of the same ticker had >= 960 minutes out.
+        The market must be excluded because the first-qualifying poll (which
+        defines the entry) has < 960 minutes to settlement.
+        """
+        base = tmp_path / "snapshots.jsonl"
+        rows = [
+            # EARLY poll with 1000 minutes (but NOT first-qualifying: ask > 97c)
+            {"ts": "2026-12-25T12:00:00+00:00", "direction": "high",
+             "ticker": "X", "station": "KORD", "date": "2026-12-25",
+             "yes_ask": 15, "no_ask": 98,  # 98c is NOT in [80, 97]
+             "no_book_status": "ok", "no_ask_levels": [{"price": 0.98, "size": 5}],
+             "minutes_to_settlement": 1000},
+            # LATE poll (first-qualifying: ask in [80, 97]c) with 500 minutes (< 960)
+            {"ts": "2026-12-26T10:00:00+00:00", "direction": "high",
+             "ticker": "X", "station": "KORD", "date": "2026-12-26",
+             "yes_ask": 15, "no_ask": 85,  # 85c IS in [80, 97]
+             "no_book_status": "ok", "no_ask_levels": [{"price": 0.86, "size": 5}],
+             "minutes_to_settlement": 500},  # < 960
+        ]
+        base.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        monkeypatch.setattr(
+            "src.scripts.favourite_rule_eval.load_outcomes",
+            lambda tickers, db_path=None, gamma_cache_path=None: {"X": False},
+        )
+        result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
+        # The first-qualifying poll of ticker X is at 2026-12-26T10:00:00 with 500 minutes.
+        # H4-RE must NOT use the earlier 2026-12-25 poll's 1000 minutes.
+        # Therefore, X is excluded.
+        assert result["h4re"]["n_entries"] == 0  # Should be excluded
+        assert result["h4re"]["n_before_t0"] == 0  # No pre-T0_RE entries
+        assert result["h4re"]["n_not_early"] == 1  # Counted as dropped (< 960 min)
