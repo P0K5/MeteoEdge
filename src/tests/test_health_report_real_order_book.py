@@ -291,6 +291,58 @@ class TestBuildRealOrderBook:
         # full section's flags this time.
         assert flags["status"] == "WARN"
 
+    def test_h4re_line_rendered_when_present(self, monkeypatch):
+        """H4-RE line is rendered when present (issue #1597)."""
+        rows = [
+            _snap("A", ts="2026-12-14T11:00:00+00:00", yes_ask=15, no_ask=85,
+                  no_book_status="ok", no_ask_levels=_levels(0.86)),
+        ]
+        monkeypatch.setattr(dhr, "_load_h4_book_snapshots", lambda since, **kw: rows)
+        monkeypatch.setattr(dhr, "_evaluate_h4r_h5", lambda n_resamples=2000: {
+            "since": dhr.T0_R, "until": None,
+            "h4r_primary": {"n": 1, "status": "collecting", "n_scored": 0, "boot": None,
+                             "n_not_fillable": 0, "n_entries": 1},
+            "h4r_secondary": {"n": 0, "status": "collecting", "n_scored": 0, "boot": None,
+                               "n_not_fillable": 0, "n_entries": 0},
+            "h4re": {"n": 1, "status": "collecting", "n_scored": 0, "boot": None,
+                     "n_not_fillable": 0, "n_entries": 1, "n_not_early": 0},
+            "h5": {"n": 1, "status": "collecting", "n_scored": 0, "boot": None,
+                   "fill_rate": None, "n_trigger_ok": 1},
+            "h6w_h4r": None, "h6w_h5": None,
+        })
+        lines, flags = dhr._build_real_order_book(None, NOW)
+        text = "\n".join(lines)
+        assert "[H4-RE (early entries >= 960 min)]" in text
+        assert "n resolved: 1" in text
+
+    def test_h4re_line_absent_does_not_break_report(self, monkeypatch):
+        """Daily health report tolerates missing h4re key (issue #1597 #1590 lesson)."""
+        rows = [
+            _snap("A", ts="2026-12-14T11:00:00+00:00", yes_ask=15, no_ask=85,
+                  no_book_status="ok", no_ask_levels=_levels(0.86)),
+        ]
+        monkeypatch.setattr(dhr, "_load_h4_book_snapshots", lambda since, **kw: rows)
+        # Simulate an older _evaluate_h4r_h5 result that doesn't have h4re key
+        # (e.g., before issue #1597 was implemented)
+        monkeypatch.setattr(dhr, "_evaluate_h4r_h5", lambda n_resamples=2000: {
+            "since": dhr.T0_R, "until": None,
+            "h4r_primary": {"n": 1, "status": "collecting", "n_scored": 0, "boot": None,
+                             "n_not_fillable": 0, "n_entries": 1},
+            "h4r_secondary": {"n": 0, "status": "collecting", "n_scored": 0, "boot": None,
+                               "n_not_fillable": 0, "n_entries": 0},
+            # h4re key is intentionally missing
+            "h5": {"n": 1, "status": "collecting", "n_scored": 0, "boot": None,
+                   "fill_rate": None, "n_trigger_ok": 1},
+            "h6w_h4r": None, "h6w_h5": None,
+        })
+        lines, flags = dhr._build_real_order_book(None, NOW)
+        text = "\n".join(lines)
+        # The report should not crash and should contain the section header
+        assert f"H4-R / H5 (pre-registered #1545, since {dhr.T0_R}):" in text
+        assert "[H4-R 80-97c (primary)]" in text
+        # H4-RE line should simply be absent when h4re key is missing
+        assert "[H4-RE" not in text
+
     def test_real_ask_level_removed(self):
         """issue #1584 removes ``REAL_ASK_FIRST_READ_N`` -- nothing else
         uses it (the sub-block it gated is replaced by H4-R/H5)."""
