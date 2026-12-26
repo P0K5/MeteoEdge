@@ -1083,6 +1083,20 @@ class Database:
                 # alone and must not shift mid-test.
                 ("candidates", "market_date", "TEXT"),
                 ("trades", "market_date", "TEXT"),
+                # Issue #1595: real order-book read of the side actually
+                # bought, at entry -- `actual_price` above is the Gamma
+                # outcomePrices displayed/mid price, not a tradable one (the
+                # same flaw that made the H4 forward test's early numbers
+                # look better than reality, see #1579/#1580). Additive
+                # telemetry only: `actual_price`/`pnl`/
+                # `settle_shadow_trades()` are unchanged, and no gate reads
+                # either new column. NULL for every row written before this
+                # migration, and for any row whose entry-time batched book
+                # fetch failed or found no token id
+                # (`entry_book_status='error'`) or an empty book
+                # (`entry_book_status='empty'`).
+                ("trades", "real_ask_cents", "REAL"),
+                ("trades", "entry_book_status", "TEXT"),
             ]:
                 try:
                     self._conn.execute(
@@ -1305,6 +1319,14 @@ class Database:
                 market_date_expr = (
                     "market_date" if "market_date" in old_col_names else "NULL"
                 )
+                # Issue #1595: same defensive carry-over rationale as
+                # market_date_expr above.
+                real_ask_cents_expr = (
+                    "real_ask_cents" if "real_ask_cents" in old_col_names else "NULL"
+                )
+                entry_book_status_expr = (
+                    "entry_book_status" if "entry_book_status" in old_col_names else "NULL"
+                )
                 self._rebuild_trades_table(
                     column_defs="""
                         id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1334,7 +1356,9 @@ class Database:
                         p_yes_raw       REAL,
                         end_date        TEXT,
                         is_next_day     INTEGER NOT NULL DEFAULT 0,
-                        market_date     TEXT
+                        market_date     TEXT,
+                        real_ask_cents  REAL,
+                        entry_book_status TEXT
                     """,
                     select_columns=(
                         "id,ts,station,ticker,bracket_low,bracket_high,side,"
@@ -1342,7 +1366,7 @@ class Database:
                         "order_id,outcome,pnl,capital_before,capital_after,settled_at,"
                         f"{fee_expr},size_eur,{close_reason_expr},{mtsc_expr},{bid_depth_expr},"
                         f"{direction_expr},{p_yes_raw_expr},{end_date_expr},{is_next_day_expr},"
-                        f"{market_date_expr}"
+                        f"{market_date_expr},{real_ask_cents_expr},{entry_book_status_expr}"
                     ),
                 )
                 # _rebuild_trades_table (see its docstring) only restores
@@ -1491,6 +1515,14 @@ class Database:
                     market_date_expr = (
                         "market_date" if "market_date" in old_cols else "NULL"
                     )
+                    # Issue #1595: same defensive carry-over rationale as
+                    # market_date_expr above.
+                    real_ask_cents_expr = (
+                        "real_ask_cents" if "real_ask_cents" in old_cols else "NULL"
+                    )
+                    entry_book_status_expr = (
+                        "entry_book_status" if "entry_book_status" in old_cols else "NULL"
+                    )
                     self._rebuild_trades_table(
                         column_defs="""
                             id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1520,7 +1552,9 @@ class Database:
                             p_yes_raw       REAL,
                             end_date        TEXT,
                             is_next_day     INTEGER NOT NULL DEFAULT 0,
-                            market_date     TEXT
+                            market_date     TEXT,
+                            real_ask_cents  REAL,
+                            entry_book_status TEXT
                         """,
                         select_columns=(
                             "id,ts,station,ticker,bracket_low,bracket_high,side,"
@@ -1528,7 +1562,7 @@ class Database:
                             "order_id,outcome,pnl,capital_before,capital_after,settled_at,"
                             "estimated_fee_cents,size_eur,close_reason,minutes_to_settlement_at_close,"
                             f"bid_depth_at_close,direction,p_yes_raw,end_date,is_next_day,"
-                            f"{market_date_expr}"
+                            f"{market_date_expr},{real_ask_cents_expr},{entry_book_status_expr}"
                         ),
                     )
                 else:
@@ -2726,6 +2760,8 @@ class Database:
         direction: str = "high",
         p_yes_raw: "float | None" = None,
         end_date: "str | None" = None,
+        real_ask_cents: "float | None" = None,
+        entry_book_status: "str | None" = None,
     ) -> int:
         """Insert a trade record; returns the new row id.
 
@@ -2733,6 +2769,13 @@ class Database:
         settle_live_trades() (#609) to match a row to a settlement date
         without depending on live_trades.jsonl. Optional -- rows without it
         fall back to the station-local date of ``ts`` at settlement time.
+
+        ``real_ask_cents``/``entry_book_status`` (issue #1595): a real
+        order-book read of the side actually bought, at entry -- distinct
+        from ``actual_price`` (the fill price, for live rows) and never
+        read by any gate or P&L computation. NULL/None when the caller
+        didn't have a book read (e.g. a fetch failure or missing token id
+        -- see ``entry_book_status='error'``).
         """
         with self._lock:
             cur = self._conn.execute(
@@ -2740,13 +2783,14 @@ class Database:
                 "(ts,station,ticker,bracket_low,bracket_high,side,"
                 "predicted_price,actual_price,slippage,predicted_edge,mode,order_id,"
                 "outcome,pnl,capital_before,capital_after,settled_at,size_eur,direction,"
-                "p_yes_raw,end_date) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "p_yes_raw,end_date,real_ask_cents,entry_book_status) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ts, station, ticker, bracket_low, bracket_high, side,
                     predicted_price, actual_price, slippage, predicted_edge, mode,
                     order_id, outcome, pnl, capital_before, capital_after, settled_at,
                     size_eur, direction, p_yes_raw, end_date,
+                    real_ask_cents, entry_book_status,
                 ),
             )
             self._conn.commit()
@@ -3134,6 +3178,8 @@ class Database:
         p_yes_raw: "float | None" = None,
         is_next_day: int = 0,
         market_date: "str | None" = None,
+        real_ask_cents: "float | None" = None,
+        entry_book_status: "str | None" = None,
     ) -> tuple[int, bool]:
         """Insert a shadow trade row, or update actual_price if one already exists today.
 
@@ -3154,6 +3200,18 @@ class Database:
                 insert, same rationale as is_next_day above: the dedup key
                 does not include it, and a market's own date can't change
                 underneath an existing row.
+            real_ask_cents: a real order-book read of the side actually
+                bought, at the time of THIS call (issue #1595) -- mirrors
+                Candidate.real_ask_cents. Unlike is_next_day/market_date
+                above, this follows the SAME refresh rule as actual_price on
+                the dedup-hit UPDATE path: each poll's latest book read for
+                an already-logged bracket overwrites the previous one, same
+                as actual_price already does (both are "latest observed
+                value", not "value at first sight"). Never read by
+                settle_shadow_trades() or any gate.
+            entry_book_status: how real_ask_cents was obtained
+                ('ok'/'empty'/'error') -- refreshed alongside real_ask_cents
+                on both the insert and dedup-hit UPDATE paths.
 
         Returns (row_id, created) where created=True means a new row was inserted,
         False means an existing row's actual_price was updated.
@@ -3168,10 +3226,12 @@ class Database:
             )
             row = cur.fetchone()
             if row is not None:
-                # Existing row: update actual_price to the latest observed value
+                # Existing row: update actual_price (and the real-ask fields,
+                # same refresh rule -- issue #1595) to the latest observed value
                 self._conn.execute(
-                    "UPDATE trades SET actual_price=? WHERE id=?",
-                    (actual_price, row[0]),
+                    "UPDATE trades SET actual_price=?, real_ask_cents=?, "
+                    "entry_book_status=? WHERE id=?",
+                    (actual_price, real_ask_cents, entry_book_status, row[0]),
                 )
                 self._conn.commit()
                 return row[0], False
@@ -3181,13 +3241,13 @@ class Database:
                 "(ts,station,ticker,bracket_low,bracket_high,side,"
                 "predicted_price,actual_price,slippage,predicted_edge,mode,order_id,"
                 "outcome,pnl,capital_before,capital_after,settled_at,direction,p_yes_raw,"
-                "is_next_day,market_date) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "is_next_day,market_date,real_ask_cents,entry_book_status) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ts, station, ticker, bracket_low, bracket_high, side,
                     predicted_price, actual_price, None, predicted_edge, "shadow",
                     None, None, None, capital_before, None, None, direction, p_yes_raw,
-                    int(is_next_day), market_date,
+                    int(is_next_day), market_date, real_ask_cents, entry_book_status,
                 ),
             )
             self._conn.commit()

@@ -78,6 +78,8 @@ class LiveTrader:
         predicted_edge: float = 0.0,
         p_yes_raw: "float | None" = None,
         end_date: str = "",
+        real_ask_cents: "float | None" = None,
+        entry_book_status: "str | None" = None,
     ) -> str:
         """Place a GTC limit order. Returns order_id string.
 
@@ -120,6 +122,8 @@ class LiveTrader:
                     size_eur=size_usdc,  # issue #746: stake at placement, before any outcome
                     p_yes_raw=p_yes_raw,
                     end_date=end_date or None,
+                    real_ask_cents=real_ask_cents,
+                    entry_book_status=entry_book_status,
                 )
                 self._db.open_position(
                     trade_id=trade_id,

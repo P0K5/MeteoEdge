@@ -42,6 +42,7 @@ from src.monitoring.alerts import AlertManager
 from src.risk.manager import RiskManager
 from src.strategy.scanner import (
     scan_markets, is_highest_temp_market, is_lowest_temp_market, enrich_h4_zone_book_levels,
+    enrich_candidate_entry_book_levels,
 )
 from src.strategy.favourite_pilot import maybe_settle_pilot_orders_hourly, run_favourite_pilot
 from src.weather.builder import (
@@ -472,6 +473,8 @@ def _append_live_trade(record: dict, db=None) -> None:
                 capital_before=float(record.get("size_eur", 5.0)),
                 size_eur=float(record["size_eur"]) if record.get("size_eur") is not None else None,  # issue #746
                 end_date=record.get("end_date") or None,
+                real_ask_cents=record.get("real_ask_cents"),
+                entry_book_status=record.get("entry_book_status"),
             )
     except Exception as e:
         log.warning("[run] DB live trade write failed: %s", e)
@@ -700,6 +703,19 @@ def poll_once(
     except Exception:
         log.warning("[run] H4-zone book enrichment failed", exc_info=True)
 
+    # Real-ask capture for every shadow/live candidate, at any displayed
+    # price (issue #1595): one extra batched request, bounded to the side
+    # each candidate actually entered -- unlike the H4-zone capture above,
+    # not bounded to the 75-99c band. Additive only (real_ask_cents/
+    # entry_book_status on the Candidate only); never touches actual_price,
+    # pnl, or any gate. enrich_candidate_entry_book_levels() itself never
+    # raises; this is a second, belt-and-suspenders guard, same pattern as
+    # the H4-zone call above.
+    try:
+        enrich_candidate_entry_book_levels(candidates)
+    except Exception:
+        log.warning("[run] entry book-level enrichment failed", exc_info=True)
+
     # Check zero-evaluation watchdog (issue #686)
     _check_zero_eval_watchdog(ts, len(markets), len(snapshots), db=db)
 
@@ -887,6 +903,8 @@ def poll_once(
                         p_yes_raw=cand.p_yes_raw,
                         is_next_day=int(cand.is_next_day),
                         market_date=cand.market_date,
+                        real_ask_cents=cand.real_ask_cents,
+                        entry_book_status=cand.entry_book_status,
                     )
                     if _created:
                         log.info(
