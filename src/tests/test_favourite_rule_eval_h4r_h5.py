@@ -556,6 +556,7 @@ class TestH4REEarlyEntryFilter:
         )
         result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
         assert result["h4re"]["n_entries"] == 0  # Should be excluded by early filter
+        assert result["h4re"]["n_before_t0"] == 0  # No pre-T0_RE entries
         assert result["h4re"]["n_not_early"] == 1  # Counted as dropped by early filter
 
     def test_h4re_trigger_with_none_minutes_does_not_count(self, tmp_path, monkeypatch):
@@ -575,6 +576,7 @@ class TestH4REEarlyEntryFilter:
         )
         result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
         assert result["h4re"]["n_entries"] == 0  # Should be excluded
+        assert result["h4re"]["n_before_t0"] == 0  # No pre-T0_RE entries
         assert result["h4re"]["n_not_early"] == 1  # Counted as dropped by early filter
 
     def test_h4re_trigger_before_t0_re_excluded_even_with_early_minutes(
@@ -597,7 +599,8 @@ class TestH4REEarlyEntryFilter:
         )
         result = evaluate_h4r_h5(snapshot_base=base, n_resamples=200)
         assert result["h4re"]["n_entries"] == 0  # Should be excluded
-        assert result["h4re"]["n_not_early"] == 1  # Counted as dropped by early filter
+        assert result["h4re"]["n_before_t0"] == 1  # Counted as before T0_RE
+        assert result["h4re"]["n_not_early"] == 0  # None in the not-early category
 
     def test_h4re_no_substitution_rule(self, tmp_path, monkeypatch):
         """H4-RE uses only the trigger poll's minutes_to_settlement; no substitution.
@@ -632,4 +635,5 @@ class TestH4REEarlyEntryFilter:
         # H4-RE must NOT use the earlier 2026-12-25 poll's 1000 minutes.
         # Therefore, X is excluded.
         assert result["h4re"]["n_entries"] == 0  # Should be excluded
-        assert result["h4re"]["n_not_early"] == 1  # Counted as dropped
+        assert result["h4re"]["n_before_t0"] == 0  # No pre-T0_RE entries
+        assert result["h4re"]["n_not_early"] == 1  # Counted as dropped (< 960 min)

@@ -1401,8 +1401,9 @@ def evaluate_h4r_h5(
     - ``h4r_primary``/``h4r_secondary``: add ``n_not_fillable``/``n_entries``
       to ``h4r_h5_verdict``'s own dict.
     - ``h4re``: H4-R restricted to triggers >= T0_RE with minutes_to_settlement >= 960
-      (issue #1597). Adds ``n_not_fillable``, ``n_entries``, and ``n_not_early``
-      (entries dropped by the early filter).
+      (issue #1597). Adds ``n_not_fillable``, ``n_entries``, ``n_before_t0`` (entries
+      with ts < T0_RE), and ``n_not_early`` (entries with ts >= T0_RE but
+      minutes_to_settlement < 960 or None).
     - ``h5``: adds ``score_h5_entries``'s diagnostics (fill rate, win rate
       filled/unfilled, ROI at displayed).
     - ``h6w_h4r``/``h6w_h5``: stake-weighted variants (issue #1545 amendment
@@ -1437,13 +1438,14 @@ def evaluate_h4r_h5(
     # (issue #1597, amendment 2026-12-26T09:22:39Z). Filter entries to those with
     # ts >= T0_RE and whose trigger snapshot has minutes_to_settlement >= 960.
     h4re_entries = []
-    n_h4re_not_early = 0  # entries dropped by the early filter
+    n_h4re_before_t0 = 0  # entries dropped because ts < T0_RE
+    n_h4re_not_early = 0  # entries dropped because ts >= T0_RE but minutes_to_settlement < 960 or None
     h4re_t0_dt = _parse_ts(T0_RE)
     for e in entries:
         entry_ts = _parse_ts(e.get("ts"))
         # Check if entry is at or after T0_RE
         if entry_ts is None or entry_ts < h4re_t0_dt:
-            n_h4re_not_early += 1
+            n_h4re_before_t0 += 1
             continue
         # Check if trigger snapshot has minutes_to_settlement >= 960
         trigger_row = row_by_key.get((e.get("ticker"), e.get("ts")))
@@ -1460,7 +1462,7 @@ def evaluate_h4r_h5(
     h4re = {
         **h4re_verdict,
         "n_not_fillable": n_h4re_not_fillable, "n_entries": len(h4re_entries),
-        "n_not_early": n_h4re_not_early,
+        "n_before_t0": n_h4re_before_t0, "n_not_early": n_h4re_not_early,
     }
 
     h4r_primary_verdict = h4r_h5_verdict(h4r_rows, n_resamples=n_resamples)
