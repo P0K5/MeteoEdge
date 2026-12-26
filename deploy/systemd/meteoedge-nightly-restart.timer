@@ -1,0 +1,10 @@
+[Unit]
+Description=Run MeteoEdge nightly restart daily at 03:30 UTC (issue #1599)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+AccuracySec=1m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

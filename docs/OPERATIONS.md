@@ -106,6 +106,62 @@ could not be read locally. **Operator action item:** after deploying, check
 first real run under the new caps, and tighten/loosen the cap if the
 measured peak isn't comfortably (~2x) below it.
 
+### Nightly restart stopgap for the memory leak (issue #1599)
+
+`meteoedge.service` leaks ~57-68 MB/hour (10.9 GB after 7.4 days before
+#1593/#1594; 4.54 GB after 65h after #1593/#1594 — that fix removed a real
+inefficiency but **not** the leak; root cause still unknown, pending a live
+`py-spy`/`memray` profiler run). Left alone it reaches the host's 15 GB
+limit in ~9-10 days and the kernel OOM-killer picks it at a random moment.
+
+**This is a stopgap, not the fix** — remove `meteoedge-nightly-restart.*`
+and the `MemoryHigh`/`MemoryMax` caps below once the leak's root cause is
+found and fixed (track on issue #1599).
+
+- `meteoedge-nightly-restart.timer` fires `meteoedge-nightly-restart.service`
+  daily at **03:30 UTC** (`Persistent=false` — a missed fire due to downtime
+  is not made up; tomorrow's fire is enough).
+- The service (`Type=oneshot`) runs `src.scripts.nightly_restart_guard`,
+  which **skips the restart (exits 0, logs why) rather than risk
+  interrupting a live order** if either is true, read from the exact same
+  sources the bot itself uses so this can never disagree with it:
+  - `FAV_PILOT_MODE` (DB-backed live config) is `live` — the only favourite-
+    pilot mode that places a real order (issue #1554). `off`/`paper` never
+    block the restart.
+  - At least one station currently has `yes_enabled`/`no_enabled=True` —
+    the `station_overrides` DB row (or, absent a row, the `SHADOW_STATIONS`/
+    `SHADOW_STATIONS_YES`/`SHADOW_STATIONS_NO` env vars), the same per-station
+    lookup `src/strategy/scanner.py` performs each poll and the same
+    mechanism `src/scripts/halt_live_trading.py` uses to turn live trading
+    off for every station at once. There is no separate "live weather
+    trading" flag.
+  - An existing open position is deliberately **not** part of this check —
+    `run.py`'s own startup ("`[startup] recovered N open position(s) from
+    DB`") already recovers one safely across a restart; the risk here is an
+    order actively in flight, not one already resting in the DB.
+  - When neither blocks it, it runs `systemctl restart meteoedge.service`.
+- Unit-tested in `src/tests/test_nightly_restart_guard.py`
+  (`restart_allowed()`/`favourite_pilot_live_enabled()`/
+  `live_weather_trading_enabled()`/`main()`).
+- Does **not** produce false WARNs in the daily health report: a
+  `systemctl restart` is a manual stop+start, never a systemd `Restart=`
+  trigger, so it does not increment the `NRestarts` the Services section
+  alarms on (`UNIT_RESTART_WARN` in `daily_health_report.py`); the restart
+  itself takes seconds, well under the 20-minute Bot Pulse gap threshold.
+  See `src/tests/test_health_report_services.py::
+  test_nightly_restart_does_not_flag_services_warn` and
+  `src/tests/test_daily_health_report.py::TestBuildBotHealth::
+  test_nightly_restart_gap_does_not_warn`.
+
+**Install (owner-run, sudo required):**
+```bash
+sudo cp deploy/systemd/meteoedge-nightly-restart.* /etc/systemd/system/
+sudo cp deploy/systemd/meteoedge.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now meteoedge-nightly-restart.timer
+sudo systemctl restart meteoedge.service   # apply the new MemoryHigh/MemoryMax caps
+```
+
 ### Systemd Units
 
 #### meteoedge.service
@@ -128,6 +184,8 @@ EnvironmentFile=/home/p0k5/MeteoEdge/.env
 ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u -m src.scripts.run --live
 Restart=always
 RestartSec=10s
+MemoryHigh=6G
+MemoryMax=8G
 StandardOutput=append:/home/p0k5/MeteoEdge/logs/bot.log
 StandardError=append:/home/p0k5/MeteoEdge/logs/bot.log
 
@@ -141,6 +199,7 @@ WantedBy=multi-user.target
 - **EnvironmentFile**: Points to `.env` for credentials and configuration
 - **ExecStart**: Runs with `--live` for real trading (change to `--paper` for simulation)
 - **Restart**: Always restarts (10-second delay); never gives up (`StartLimitIntervalSec=0`, explicit, issue #1384) -- see "Restart policy audit"
+- **MemoryHigh=6G / MemoryMax=8G** (issue #1599, defence-in-depth for the memory leak above): `MemoryHigh` throttles and applies reclaim pressure past 6G; `MemoryMax` is the 8G hard cap -- `Restart=always` above already brings the process back if it's ever hit. With the nightly restart in place, neither should ever be reached in practice.
 - **Logging**: Appends to `/home/p0k5/MeteoEdge/logs/bot.log`
 
 **Operational commands:**
