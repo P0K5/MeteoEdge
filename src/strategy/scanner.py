@@ -555,6 +555,88 @@ def enrich_h4_zone_book_levels(
         snap[f"{side}_book_status"] = "ok" if (bids or asks) else "empty"
 
 
+def enrich_candidate_entry_book_levels(
+    candidates: "list[Candidate]",
+    fetch_books_batch_fn=None,
+) -> None:
+    """Populate ``real_ask_cents``/``entry_book_status`` on every *candidate*
+    with a real order-book read of the side actually being entered, via
+    exactly ONE batched order-book request -- issue #1595.
+
+    **Why this exists.** ``enrich_h4_zone_book_levels`` (#1579) only reads a
+    real book for brackets whose *displayed* ask sits in the 75-99c H4 band --
+    a repricing check (#1595) found 46/128 recent shadow trades had no real
+    price at all because their displayed price fell outside that band, and
+    the ones that did have a real price were mispriced by +2.7c (YES) /
+    +5.1c (NO) on average versus the stored ``actual_price``. This function
+    covers every bracket that actually produces a shadow or live candidate,
+    regardless of its displayed price -- the H4 zone band itself
+    (``H4_ZONE_ASK_MIN/MAX_CENTS``) is untouched; this is a second, wider
+    capture aimed at a different population (candidates, not all snapshots).
+
+    **Additive only.** Sets only ``real_ask_cents``/``entry_book_status`` on
+    each *candidate* object -- it never touches ``cand.price_cents``,
+    ``cand.edge_cents``, ``cand.confidence``, or any other field any gate or
+    ``actual_price``/``pnl`` computation reads.
+
+    Only the side actually bought is fetched: ``cand.bracket.yes_token_id``
+    for a YES candidate, ``cand.bracket.no_token_id`` for a NO candidate
+    (never the other side -- the #737 class of bug, where a NO row was once
+    priced off the YES side).
+
+    **Never fails or slows a poll.** Bounded to exactly one
+    ``fetch_books_batch_fn`` call (a single batched HTTP request with a
+    short timeout) regardless of how many candidates this poll produced; no
+    call at all when there are no candidates or none carry a token id. On
+    any failure -- the batched call itself raises, or returns something
+    unusable -- every attempted candidate's ``entry_book_status`` is set to
+    ``"error"`` (``real_ask_cents`` stays ``None``) and the function returns
+    normally; it never raises, never retries, and never falls back to a
+    per-candidate fetch.
+
+    Args:
+        candidates: the list of Candidate objects scan_markets() returned
+            (mutated in place).
+        fetch_books_batch_fn: injected for tests; defaults to
+            ``src.data.polymarket.fetch_books_batch``.
+    """
+    fetch_fn = fetch_books_batch_fn or fetch_books_batch
+
+    targets: "list[tuple[Candidate, str]]" = []  # (candidate, token_id)
+    for cand in candidates:
+        token_id = cand.bracket.yes_token_id if cand.side == "YES" else cand.bracket.no_token_id
+        if token_id:
+            targets.append((cand, token_id))
+        else:
+            cand.entry_book_status = "error"
+
+    if not targets:
+        return
+
+    token_ids = list(dict.fromkeys(tid for _, tid in targets))
+
+    try:
+        books = fetch_fn(token_ids)
+    except Exception as e:
+        log.warning("[entry-book] batched fetch raised: %s", e)
+        books = {}
+
+    if not isinstance(books, dict):
+        books = {}
+
+    for cand, tid in targets:
+        ob = books.get(tid)
+        if not isinstance(ob, dict) or ("bids" not in ob and "asks" not in ob):
+            cand.entry_book_status = "error"
+            continue
+        asks = _top_book_levels(ob.get("asks"), best_first_desc=False, limit=1)
+        if asks:
+            cand.real_ask_cents = round(asks[0]["price"] * 100, 2)
+            cand.entry_book_status = "ok"
+        else:
+            cand.entry_book_status = "empty"
+
+
 @dataclass
 class Candidate:
     """A market where our model sees a tradeable edge."""
@@ -598,6 +680,14 @@ class Candidate:
     # next local day -- this field records the truth without changing
     # `is_next_day`, any gate, or any probability. Purely descriptive.
     market_date: "str | None" = field(default=None)
+    # Real order-book ask (cents, float -- not clamped to [1, 99]) of the
+    # side actually entered, and how it was obtained -- issue #1595.
+    # Populated by enrich_candidate_entry_book_levels() after scan_markets()
+    # returns; None/None until then (e.g. in any test building a Candidate
+    # directly). Purely descriptive telemetry: never read by any gate,
+    # `price_cents`/`edge_cents`, or `actual_price`/`pnl` computation.
+    real_ask_cents: "float | None" = field(default=None)
+    entry_book_status: "str | None" = field(default=None)  # 'ok' / 'empty' / 'error'
 
 
 def no_entry_margin_gap(

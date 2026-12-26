@@ -181,3 +181,39 @@ class TestNoLiveStateJson:
             # No .json files should have been created
             json_files = [f for f in os.listdir(tmpdir) if f.endswith(".json")]
             assert json_files == []
+
+
+class TestPlaceOrderRealAskFields1595:
+    """Issue #1595: place_order() threads real_ask_cents/entry_book_status
+    through to the trades row, additive to the existing actual_price fill
+    price -- it never changes actual_price itself."""
+
+    def test_defaults_to_null_when_not_passed(self):
+        db = _db()
+        trader = _make_trader(db)
+        trader.client.place_limit_order.return_value = _accepted("ord-ra-1")
+
+        trader.place_order(
+            token_id="tok-ra-1", side="NO", price_cents=70, size_usdc=5.0,
+            station="KORD", ticker="0xtok-ra-1-condition", bracket_low=32.0, bracket_high=36.0,
+        )
+
+        row = db.get_trade_by_order_id("ord-ra-1")
+        assert row["real_ask_cents"] is None
+        assert row["entry_book_status"] is None
+
+    def test_persists_real_ask_fields_without_changing_actual_price(self):
+        db = _db()
+        trader = _make_trader(db)
+        trader.client.place_limit_order.return_value = _accepted("ord-ra-2")
+
+        trader.place_order(
+            token_id="tok-ra-2", side="NO", price_cents=70, size_usdc=5.0,
+            station="KORD", ticker="0xtok-ra-2-condition", bracket_low=32.0, bracket_high=36.0,
+            real_ask_cents=74.3, entry_book_status="ok",
+        )
+
+        row = db.get_trade_by_order_id("ord-ra-2")
+        assert row["real_ask_cents"] == 74.3
+        assert row["entry_book_status"] == "ok"
+        assert row["actual_price"] == 70  # the fill price -- unchanged

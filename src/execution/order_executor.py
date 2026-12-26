@@ -183,6 +183,8 @@ def _execute_live(
                     predicted_edge=round(edge_cents, 2),
                     p_yes_raw=candidate.p_yes_raw,
                     end_date=end_date,
+                    real_ask_cents=candidate.real_ask_cents,
+                    entry_book_status=candidate.entry_book_status,
                 )
             except Exception as e:
                 log.error("  [live] place_order failed: %s", e, exc_info=True)
@@ -244,6 +246,8 @@ def _execute_live(
             "edge_cents": round(edge_cents, 2),
             "p_yes_raw": candidate.p_yes_raw,
             "outcome": outcome,
+            "real_ask_cents": candidate.real_ask_cents,
+            "entry_book_status": candidate.entry_book_status,
         }, db=db)
         log.info("  [live] %s %s...", outcome, order_id[:12])
         return order_id, outcome, cancel_ok
