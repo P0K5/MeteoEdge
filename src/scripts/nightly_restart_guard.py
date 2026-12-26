@@ -38,6 +38,14 @@ Open live positions are NOT part of this check: ``run.py``'s own startup
 position surviving a restart safely -- the risk this guards against is an
 order actively in flight, not one already resting in the DB.
 
+**Privilege.** This script itself runs unprivileged as ``p0k5`` (same as
+every other timer-driven script in this repo); only the actual restart needs
+root, exactly like ``scripts/connectivity_watchdog.py``'s reboot call. It
+invokes ``sudo -n /usr/bin/systemctl restart meteoedge.service`` -- the
+narrowly-scoped, passwordless sudoers entry this requires is documented in
+``docs/OPERATIONS.md`` (one-time, manual ``visudo`` step, never applied by
+the service itself).
+
 Usage::
 
     python -m src.scripts.nightly_restart_guard --db data/meteoedge.db
@@ -58,6 +66,13 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(messag
 
 SERVICE_NAME = "meteoedge.service"
 _SYSTEMCTL_TIMEOUT_S = 30
+
+# p0k5 has no root sudo beyond the narrowly-scoped sudoers drop-in this
+# requires (docs/OPERATIONS.md's nightly-restart section) -- same pattern as
+# scripts/connectivity_watchdog.py's REBOOT_COMMAND. -n: never prompt for a
+# password; if the sudoers entry is missing this fails fast instead of
+# hanging the oneshot.
+RESTART_COMMAND = ["sudo", "-n", "/usr/bin/systemctl", "restart", SERVICE_NAME]
 
 
 def favourite_pilot_live_enabled(db: Database) -> bool:
@@ -123,8 +138,7 @@ def main(argv: "list[str] | None" = None) -> int:
         return 0
 
     try:
-        subprocess.run(["systemctl", "restart", SERVICE_NAME],
-                        check=True, timeout=_SYSTEMCTL_TIMEOUT_S)
+        subprocess.run(RESTART_COMMAND, check=True, timeout=_SYSTEMCTL_TIMEOUT_S)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         log.exception("[nightly-restart] systemctl restart %s failed", SERVICE_NAME)
         return 1

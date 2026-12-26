@@ -137,8 +137,17 @@ def test_main_restarts_when_allowed(tmp_path: Path):
     assert rc == 0
     mock_run.assert_called_once()
     args, kwargs = mock_run.call_args
-    assert args[0] == ["systemctl", "restart", "meteoedge.service"]
+    # p0k5 has no root sudo beyond this narrowly-scoped command (OPERATIONS.md
+    # sudoers drop-in) -- a bare "systemctl restart" would fail every night.
+    assert args[0] == ["sudo", "-n", "/usr/bin/systemctl", "restart", "meteoedge.service"]
     assert kwargs.get("check") is True
+
+
+def test_restart_command_is_the_exact_sudo_invocation():
+    """Pins the argv itself, independent of main()'s wiring -- a future
+    refactor that drops `-n` or the absolute path would silently reintroduce
+    either a password prompt (hangs the oneshot) or a PATH-dependent lookup."""
+    assert guard.RESTART_COMMAND == ["sudo", "-n", "/usr/bin/systemctl", "restart", "meteoedge.service"]
 
 
 def test_main_dry_run_never_calls_systemctl(tmp_path: Path):

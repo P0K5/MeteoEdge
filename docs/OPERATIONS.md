@@ -139,10 +139,14 @@ found and fixed (track on issue #1599).
     `run.py`'s own startup ("`[startup] recovered N open position(s) from
     DB`") already recovers one safely across a restart; the risk here is an
     order actively in flight, not one already resting in the DB.
-  - When neither blocks it, it runs `systemctl restart meteoedge.service`.
+  - When neither blocks it, it runs
+    `sudo -n /usr/bin/systemctl restart meteoedge.service` (see "Sudoers
+    drop-in" below — `p0k5` otherwise has no root sudo beyond
+    `/sbin/reboot`, same as `scripts/connectivity_watchdog.py`).
 - Unit-tested in `src/tests/test_nightly_restart_guard.py`
   (`restart_allowed()`/`favourite_pilot_live_enabled()`/
-  `live_weather_trading_enabled()`/`main()`).
+  `live_weather_trading_enabled()`/`main()`, including a test pinning the
+  exact `RESTART_COMMAND` argv).
 - Does **not** produce false WARNs in the daily health report: a
   `systemctl restart` is a manual stop+start, never a systemd `Restart=`
   trigger, so it does not increment the `NRestarts` the Services section
@@ -153,6 +157,39 @@ found and fixed (track on issue #1599).
   `src/tests/test_daily_health_report.py::TestBuildBotHealth::
   test_nightly_restart_gap_does_not_warn`.
 
+**Sudoers drop-in (owner, one-time, manual — not scripted).** `p0k5` runs
+the oneshot itself unprivileged, same as every other timer-driven script in
+this repo; only the actual restart needs root. Grant exactly that command,
+nothing broader, following the same pattern as
+`docs/DEPLOY_CONNECTIVITY_WATCHDOG.md`'s reboot sudoers entry:
+
+```bash
+sudo visudo -f /etc/sudoers.d/meteoedge-restart
+```
+
+Add exactly this line (no wildcards beyond the single command):
+
+```
+p0k5 ALL=(root) NOPASSWD: /usr/bin/systemctl restart meteoedge.service
+```
+
+`visudo -f` already validates syntax on save. Then lock down permissions and
+re-validate explicitly:
+
+```bash
+sudo chmod 0440 /etc/sudoers.d/meteoedge-restart
+sudo visudo -cf /etc/sudoers.d/meteoedge-restart
+sudo -l -U p0k5   # expect: (root) NOPASSWD: /usr/bin/systemctl restart meteoedge.service
+```
+
+Confirm `p0k5` can run exactly this command without a password, and nothing
+broader is permitted:
+
+```bash
+sudo -u p0k5 sudo -n /usr/bin/systemctl restart meteoedge.service  # should run without prompting
+sudo -u p0k5 sudo -n /usr/bin/systemctl stop meteoedge.service     # should FAIL (not permitted)
+```
+
 **Install (owner-run, sudo required):**
 ```bash
 sudo cp deploy/systemd/meteoedge-nightly-restart.* /etc/systemd/system/
@@ -160,6 +197,16 @@ sudo cp deploy/systemd/meteoedge.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now meteoedge-nightly-restart.timer
 sudo systemctl restart meteoedge.service   # apply the new MemoryHigh/MemoryMax caps
+```
+
+**Post-deploy manual validation (owner, do once after the sudoers entry is
+in place):**
+```bash
+sudo -u p0k5 /home/p0k5/MeteoEdge/.venv/bin/python -m src.scripts.nightly_restart_guard \
+  --db /home/p0k5/MeteoEdge/data/meteoedge.db --dry-run   # confirm the skip/allow decision logs correctly, no sudo prompt
+sudo systemctl start meteoedge-nightly-restart.service    # run it for real, once, outside the 03:30 window
+sudo journalctl -u meteoedge-nightly-restart.service -n 20  # confirm "restarted meteoedge.service" (or a logged skip reason) with no permission error
+systemctl show meteoedge.service -p NRestarts              # re-check after a few nights (see judgment-call note above) that this hasn't climbed by ~1/night
 ```
 
 ### Systemd Units
