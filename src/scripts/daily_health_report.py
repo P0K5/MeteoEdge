@@ -1390,6 +1390,9 @@ def _build_real_order_book(db, today: datetime) -> "tuple[list[str], dict]":
         if h6w_h4r:
             lines.extend(_fmt_h6w_verdict("80-97c", h6w_h4r))
         lines.extend(_fmt_h4r_h5_verdict("H4-R 90-97c (secondary)", h4r_h5["h4r_secondary"]))
+        h4re = h4r_h5.get("h4re")
+        if h4re:
+            lines.extend(_fmt_h4r_h5_verdict("H4-RE (early entries >= 960 min)", h4re))
         lines.extend(_fmt_h4r_h5_verdict("H5", h4r_h5["h5"]))
         h6w_h5 = h4r_h5.get("h6w_h5")
         if h6w_h5:
