@@ -69,6 +69,19 @@ def test_high_restart_count_while_active():
     assert "78547 restarts" in flags["details"][0]
 
 
+def test_nightly_restart_does_not_flag_services_warn():
+    """Issue #1599: meteoedge-nightly-restart.timer's ``systemctl restart
+    meteoedge.service`` is a manual stop+start, not a systemd ``Restart=``
+    trigger, so it never increments NRestarts -- the unit comes back up
+    active/running with NRestarts unchanged (0 here), same as any other
+    day. See UNIT_RESTART_WARN's comment for the systemd mechanics."""
+    lines, flags = _run(
+        {"meteoedge.service": _show(n=0), "meteoedge-settle.timer": _show()},
+        "meteoedge.service loaded active running x\nmeteoedge-settle.timer loaded active waiting y\n")
+    assert flags["status"] == "OK"
+    assert not any("[WARN]" in line for line in lines)
+
+
 def test_unmanaged_unit():
     lines, flags = _run(
         {"meteoedge.service": _show(), "meteoedge-settle.timer": _show()},

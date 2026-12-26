@@ -269,6 +269,41 @@ class TestBuildBotHealth:
         assert "[OK] Healthy" in text
         conn.close()
 
+    def test_nightly_restart_gap_does_not_warn(self):
+        """Issue #1599: meteoedge-nightly-restart.timer stops and restarts
+        the bot once a day. A systemd restart of a Python process takes
+        seconds, not minutes -- simulate one ~90s gap (one missed 5-min poll)
+        among otherwise-normal 5-min-cadence polls and confirm it stays well
+        under POLL_WARN_MINUTES (20) / the poll-count ratio, so the nightly
+        restart alone never produces a WARN here."""
+        import sqlite3
+        from datetime import timedelta
+
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE TABLE poll_runs (id INTEGER PRIMARY KEY, poll_ts TEXT, mode TEXT)")
+        conn.execute("CREATE TABLE scan_decisions (poll_ts TEXT, station TEXT, date TEXT, raw_p_yes REAL, capped_p_yes REAL, yes_ask INTEGER, no_ask INTEGER)")
+
+        today = datetime.now(timezone.utc)
+        # Normal 5-min cadence for the whole window, except one restart-sized
+        # ~90s extra gap inserted partway through (simulating the nightly
+        # systemctl restart taking slightly longer than one poll interval).
+        ts = today
+        for i in range(280):
+            conn.execute("INSERT INTO poll_runs(poll_ts, mode) VALUES (?, 'live')", (ts.isoformat(),))
+            gap = timedelta(minutes=5, seconds=90) if i == 140 else timedelta(minutes=5)
+            ts = ts - gap
+        conn.commit()
+
+        db = MagicMock()
+        db._conn = conn
+
+        lines, flags = _build_bot_health(db, today)
+        text = "\n".join(lines)
+
+        assert flags["status"] == "OK"
+        assert "[OK] Healthy" in text
+        conn.close()
+
 
 # ---------------------------------------------------------------------------
 # _build_connectivity_watchdog (issue #1491)

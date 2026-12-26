@@ -1480,6 +1480,17 @@ def _build_silent_failures(db, today: datetime) -> "tuple[list[str], dict]":
 
 #: A unit with more restarts than this since its last (re)start is alarming
 #: regardless of its momentary state (issue #944: 348,602 / 78,547 restarts).
+#:
+#: Issue #1599's nightly ``meteoedge.service`` restart (memory-leak stopgap,
+#: 03:30 UTC) does NOT need an allowance here: systemd's ``NRestarts``
+#: property only counts restarts systemd itself triggers via ``Restart=``
+#: after the process exits (service_enter_restart in systemd's own
+#: service.c) -- an admin/script-issued ``systemctl restart`` is a plain
+#: stop-then-start job and never increments it. A real crash loop still
+#: blows past this threshold within hours (RestartSec=10s), so the alarm
+#: stays meaningful. If production ever shows this assumption is wrong
+#: (NRestarts climbing by ~1/day on meteoedge.service), that's the signal to
+#: add a per-unit override here rather than raise this threshold globally.
 UNIT_RESTART_WARN = 5
 
 _SYSTEMD_DIR = Path(__file__).resolve().parents[2] / "deploy" / "systemd"

@@ -14,6 +14,16 @@ EnvironmentFile=/home/p0k5/MeteoEdge/.env
 ExecStart=/home/p0k5/MeteoEdge/.venv/bin/python -u -m src.scripts.run --live
 Restart=always
 RestartSec=10s
+# Defence-in-depth memory caps (issue #1599 stopgap for the ~57-68 MB/hour
+# leak -- #1593/#1594 fixed a real inefficiency but not the leak itself).
+# meteoedge-nightly-restart.timer restarts this unit daily at 03:30 UTC so
+# memory never has time to build up; with that in place neither limit below
+# should ever be hit in practice. MemoryHigh=6G throttles and triggers
+# reclaim pressure before the hard cap; MemoryMax=8G is the hard kill --
+# Restart=always above already brings the process back. Remove both (and
+# the nightly timer) once the leak's root cause is fixed; see issue #1599.
+MemoryHigh=6G
+MemoryMax=8G
 StandardOutput=append:/home/p0k5/MeteoEdge/logs/bot.log
 StandardError=append:/home/p0k5/MeteoEdge/logs/bot.log
 
