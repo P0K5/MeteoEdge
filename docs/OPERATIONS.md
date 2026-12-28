@@ -209,6 +209,31 @@ sudo journalctl -u meteoedge-nightly-restart.service -n 20  # confirm "restarted
 systemctl show meteoedge.service -p NRestarts              # re-check after a few nights (see judgment-call note above) that this hasn't climbed by ~1/night
 ```
 
+### Per-poll RSS/uptime log line (issue #1605)
+
+A 30-min `memray` capture of the live process found the leak above is not an
+object leak -- it's glibc heap fragmentation from `fetch()` building a brand
+new `httpx.Client` (and TLS context, loading the whole CA bundle) on every
+single HTTP request (87% of all allocations). `src/http_client.py::fetch()`
+and `src/data/polymarket.py::fetch_books_batch()` now reuse one long-lived
+`httpx.Client` per thread (`threading.local()`) instead.
+
+Each `poll_once()` (`src/scripts/run.py`) ends by logging one INFO line:
+
+```
+[run] RSS=123.4MB uptime=5678s
+```
+
+read from `/proc/self/status`'s `VmRSS`; it never raises (logs nothing if
+`/proc` is unreadable). This is the only proof this fix works -- a
+single-threaded isolated repro did not reproduce the fragmentation, so
+**compare this log's trend over 24-48h post-deploy** against the pre-fix
+~60-75 MB/hour baseline, not a unit test:
+
+```bash
+journalctl -u meteoedge.service --since "-24h" | grep -oP 'RSS=\K[0-9.]+(?=MB)'
+```
+
 ### Systemd Units
 
 #### meteoedge.service

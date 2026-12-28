@@ -72,6 +72,36 @@ _last_emos_shadow_date: str = ""
 # Zero-evaluation watchdog state (issue #686)
 _zero_eval_consecutive_ticks: int = 0
 
+# Process start, for the per-poll uptime log line (issue #1605). Module
+# import time is close enough to process start for this purpose.
+_PROCESS_START_MONOTONIC: float = time.monotonic()
+
+
+def _log_rss_and_uptime() -> None:
+    """Log process RSS (MB) and uptime (s) once per poll (issue #1605).
+
+    This is the measurement that proves or disproves the httpx-client-reuse
+    fix: RSS should stop climbing ~60-75 MB/hour once the per-request TLS
+    context churn is gone. Reads ``/proc/self/status`` directly (Linux only,
+    no psutil dependency) and must never raise -- on any error (missing
+    /proc, unreadable file, unexpected format) this silently skips the log
+    line rather than disturbing the rest of the poll.
+    """
+    try:
+        rss_mb = None
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss_kb = int(line.split()[1])
+                    rss_mb = rss_kb / 1024.0
+                    break
+        if rss_mb is None:
+            return
+        uptime_s = time.monotonic() - _PROCESS_START_MONOTONIC
+        log.info("[run] RSS=%.1fMB uptime=%.0fs", rss_mb, uptime_s)
+    except Exception:
+        pass
+
 
 def _shadow_bought_side_cost_cents(
     side: str, yes_ask_cents: int, no_ask_cents=None
@@ -525,6 +555,7 @@ def poll_once(
                 win_rate_20=_win_rate_20,
                 last_poll_time=prev_poll_dt,
             )
+        _log_rss_and_uptime()
 
     if live_trader:
         order_manager.reconcile_timeout_fills(ts, db=db, live_trader=live_trader)
