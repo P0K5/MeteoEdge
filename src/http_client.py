@@ -6,6 +6,16 @@ Design decisions:
 - DomainRateLimiter enforces a minimum gap between successive requests to the
   same host, across all threads/coroutines (lock-protected).
 - fetch() retries on 429 / 503 with exponential backoff, honoring Retry-After.
+- get_client() returns one long-lived httpx.Client per thread (issue #1605):
+  fetch() runs from both the main poll loop and the collector threads (TAF,
+  JMA, MSS), so a fresh httpx.get() call used to build a brand new TLS
+  context (loading the whole CA bundle) on every single request. That churn
+  -- 87% of all allocations in a 30-min memray capture -- was the dominant
+  source of the bot's RSS growth via glibc heap fragmentation, not an object
+  leak. A client per thread (threading.local()) sidesteps any question of
+  httpx.Client thread-safety under concurrent use; it is replaced (closed and
+  recreated) if a request raises a transport-level error that may have left
+  it unusable.
 - NWS /points cache: the grid-cell URL for a lat/lon never changes, so we
   cache it for the lifetime of the process (no TTL needed).
 - Forecast cache (30-min TTL): NWS hourly forecast and Open-Meteo change at
@@ -73,6 +83,49 @@ _DOMAIN_INTERVALS: dict[str, float] = {
 }
 
 # ---------------------------------------------------------------------------
+# Per-thread long-lived httpx.Client (issue #1605)
+# ---------------------------------------------------------------------------
+
+_thread_local = threading.local()
+
+
+def get_client() -> httpx.Client:
+    """Return this thread's long-lived ``httpx.Client``, creating it on first
+    use.
+
+    One client per thread, never shared across threads -- this is called
+    from both the main poll loop and the collector threads (TAF, JMA, MSS),
+    so a per-thread client sidesteps any question of ``httpx.Client``
+    thread-safety under concurrent use. Reusing the client (instead of a
+    fresh ``httpx.Client``/TLS context per call) is the fix for issue #1605's
+    allocation-churn-driven RSS growth. ``User-Agent`` and
+    ``follow_redirects=True`` are set once here, matching the per-call
+    defaults ``fetch()`` used before.
+    """
+    client = getattr(_thread_local, "client", None)
+    if client is None:
+        client = httpx.Client(headers={"User-Agent": USER_AGENT}, follow_redirects=True)
+        _thread_local.client = client
+    return client
+
+
+def _reset_client() -> None:
+    """Close and drop this thread's client so the next ``get_client()`` call
+    builds a fresh one.
+
+    Called after a transport-level error that may have left the client's
+    connection pool unusable -- never after an ordinary HTTP error status.
+    """
+    client = getattr(_thread_local, "client", None)
+    if client is not None:
+        try:
+            client.close()
+        except Exception:
+            pass
+        _thread_local.client = None
+
+
+# ---------------------------------------------------------------------------
 # Core fetch with retry
 # ---------------------------------------------------------------------------
 
@@ -92,12 +145,7 @@ def fetch(url: str, timeout: float = 15.0, max_retries: int = 3) -> httpx.Respon
     for attempt in range(max_retries):
         _limiter.wait(domain, interval)
         try:
-            r = httpx.get(
-                url,
-                timeout=timeout,
-                headers={"User-Agent": USER_AGENT},
-                follow_redirects=True,
-            )
+            r = get_client().get(url, timeout=timeout)
 
             if r.status_code in (429, 503):
                 retry_after = float(r.headers.get("Retry-After", backoff))
@@ -126,6 +174,10 @@ def fetch(url: str, timeout: float = 15.0, max_retries: int = 3) -> httpx.Respon
                 "[http] %s network error (%s) attempt %s/%s: %s",
                 domain, type(exc).__name__, attempt + 1, max_retries, exc,
             )
+            # The client's connection pool may be in a bad state after a
+            # transport-level failure -- replace it so the next attempt (this
+            # retry loop, or the next fetch() call on this thread) starts clean.
+            _reset_client()
             time.sleep(backoff)
             backoff = min(backoff * 2, 60.0)
             last_exc = exc

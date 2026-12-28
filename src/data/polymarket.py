@@ -3,9 +3,7 @@ import logging
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import httpx
-
-from src.http_client import cached_fetch_json, fetch, USER_AGENT
+from src.http_client import cached_fetch_json, fetch, get_client
 
 log = logging.getLogger(__name__)
 from src.config import (
@@ -535,11 +533,10 @@ def fetch_books_batch(token_ids: list, timeout: float = CLOB_BOOKS_BATCH_TIMEOUT
     unique_ids = list(dict.fromkeys(token_ids))
 
     try:
-        resp = httpx.post(
+        resp = get_client().post(
             f"{POLYMARKET_CLOB_API}/books",
             json=[{"token_id": tid} for tid in unique_ids],
             timeout=timeout,
-            headers={"User-Agent": USER_AGENT},
         )
         resp.raise_for_status()
         data = resp.json()
