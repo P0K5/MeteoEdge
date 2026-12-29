@@ -224,10 +224,17 @@ keys its in-memory `_json_cache` by URL and never evicted it -- cursor-paginated
 callers (Polymarket's `/markets/keyset`, walked via `after_cursor`) build a new
 URL on every page as the cursor changes between polls, so a whole parsed page
 was retained forever for every cursor ever seen. The cache now evicts entries
-expired longer than a stale grace period (`CACHE_STALE_GRACE_MINUTES`, default
-1h -- the existing "serve stale on fetch error" behaviour still works inside
-it) on every write, and enforces a hard cap (`CACHE_MAX_ENTRIES`, default 500),
-evicting the oldest-expiring entries first.
+expired longer than a stale grace period (`CACHE_STALE_GRACE_MINUTES` -- the
+existing "serve stale on fetch error" behaviour still works inside it) on
+every write, and enforces a hard cap (`CACHE_MAX_ENTRIES`), evicting the
+oldest-expiring entries first. Both constants were tightened on 2026-12-29:
+the original defaults (grace 1h, cap 500) still let the cache plateau at
+~1-2 GB (one market page is ~3-5 MB parsed, cursor URLs change on most
+refreshes). `CACHE_STALE_GRACE_MINUTES` is now 2x the 5-min market-list TTL,
+and `CACHE_MAX_ENTRIES` is sized for ~3 pagination walks' worth of market
+pages plus NWS/Open-Meteo's stable-URL entries -- see the constants'
+docstrings in `src/http_client.py` for the exact current values and the math
+behind them.
 
 Each `poll_once()` (`src/scripts/run.py`) ends by logging one INFO line:
 
@@ -241,8 +248,8 @@ is `src/http_client.py::json_cache_size()`, the live entry count of
 This is the only proof these fixes work -- a single-threaded isolated repro
 did not reproduce the #1605 fragmentation, so **compare this log's trend over
 24-48h post-deploy** against the pre-#1605 ~60-75 MB/hour RSS baseline, and
-confirm `json_cache_entries` stays well under 500 rather than climbing with
-every cursor-paginated page ever seen, not a unit test:
+confirm `json_cache_entries` stays well under `CACHE_MAX_ENTRIES` rather than
+climbing with every cursor-paginated page ever seen, not a unit test:
 
 ```bash
 journalctl -u meteoedge.service --since "-24h" | grep -oP 'RSS=\K[0-9.]+(?=MB)'
