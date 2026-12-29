@@ -85,9 +85,14 @@ python -m cryptoedge.resolve --db data/cryptoedge.db
 # once enough data has accrued -- see the pre-registration first
 python -m cryptoedge.encompass --db data/cryptoedge.db --asset btc --window 5m
 
-# CF1 -- pre-registered favourite-at-the-real-ask test (issue #1598); opens
-# the DB read-only and refuses to print a verdict below the power bar
+# CF1 -- pre-registered favourite-at-the-real-ask test (issue #1598) on
+# 5-minute windows; opens the DB read-only and refuses to print a verdict
+# below the power bar
 python -m cryptoedge.favourite_eval --db data/cryptoedge.db
+
+# CF2 -- pre-registered favourite-at-the-real-ask test (issue #1609) on
+# 15-minute windows; identical rule, different window size and timestamp
+python -m cryptoedge.favourite_eval --db data/cryptoedge.db --variant cf2
 ```
 
 ## Health check
@@ -123,14 +128,30 @@ the bar **before** the first powered run.
 
 ## CF1 — pre-registered favourite rule at the real ask (issue #1598)
 
-`favourite_eval.py` tests whether buying the window's favourite side when its
-real ask sits in `[0.80, 0.97]` — no model, just the book — clears a bar
-**fixed before anyone looked at favourite-side outcomes** (`T0_CF =
-2026-12-26T09:22:39Z`; the issue body is the pre-registration, not this file).
-It evaluates only windows whose `window_end_ms` is after `T0_CF`, opens the DB
-read-only (`file:...?mode=ro`), and streams one bounded query per asset
-(`quotes` JOIN `resolutions`, ordered by `slug, poll_ts`) — the DB is 6.2 GB
-and is never loaded whole. It refuses to print a verdict below 1,000 primary
-(BTC) traded windows, printing progress only. Run it only per the
-pre-registration's "one look" rule; the verdict, when run, is recorded by the
-PM in `cryptoedge/OUTCOME_CF1.md`, not here.
+`favourite_eval.py --variant cf1` (the default) tests whether buying the
+window's favourite side when its real ask sits in `[0.80, 0.97]` — no model,
+just the book — clears a bar **fixed before anyone looked at favourite-side
+outcomes** (`T0_CF = 2026-12-26T09:22:39Z`; the issue body is the
+pre-registration, not this file). It evaluates only 5-minute windows whose
+`window_end_ms` is after `T0_CF`, opens the DB read-only (`file:...?mode=ro`),
+and streams one bounded query per asset (`quotes` JOIN `resolutions`, ordered
+by `slug, poll_ts`) — the DB is 6.2 GB and is never loaded whole. It refuses
+to print a verdict below 1,000 primary (BTC) traded windows, printing progress
+only. Run it only per the pre-registration's "one look" rule; the verdict, when
+run, is recorded by the PM in `cryptoedge/OUTCOME_CF1.md`, not here.
+
+## CF2 — pre-registered favourite rule on 15-minute windows (issue #1609)
+
+`favourite_eval.py --variant cf2` replicates CF1's model-free favourite rule
+but on 15-minute windows instead of 5-minute windows. Same entry logic (real ask
+in `[0.80, 0.97]`), same fee and payoff, but:
+
+- **Window size:** 15 minutes (vs 5 minutes for CF1)
+- **T0 timestamp:** 2026-12-29T10:46:29Z (fixed before examining CF2 outcomes)
+- **Bootstrap seed:** 1091 (vs 1090 for CF1)
+- **Entry-time buckets:** `< 180 s`, `180–480 s`, `≥ 480 s` (vs CF1's
+  `< 120 s`, `120–180 s`, `≥ 180 s`)
+
+CF1 and CF2 are independent pre-registrations, each with its own one-look rule
+and power bar (1,000 primary traded windows). The verdict, when run, is
+recorded by the PM in `cryptoedge/OUTCOME_CF2.md`, not here.
