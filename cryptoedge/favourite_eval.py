@@ -1,8 +1,12 @@
-"""Pre-registered CF1 -- crypto favourite rule at the real ask.
+"""Pre-registered CF1 and CF2 -- crypto favourite rule at the real ask.
 
-Pre-registration: issue #1598's body, fixed at **T0_CF = 2026-12-26T09:22:39Z**,
-written before anyone looked at favourite-side outcomes in this data. Nothing
-below may change after that timestamp; any variant is a new registration.
+Pre-registration:
+- **CF1 (issue #1598):** 5-minute windows, fixed at **T0_CF = 2026-12-26T09:22:39Z**
+- **CF2 (issue #1609):** 15-minute windows, fixed at **T0_CF2 = 2026-12-29T10:46:29Z**
+
+Both written before anyone looked at favourite-side outcomes in the respective
+data windows. Nothing below may change after those timestamps; any variant is a
+new registration.
 
 The question: the weather favourite-longshot bias was real at the displayed
 price but not capturable at the real ask (#1545, H4-R ~= 0). Crypto up/down
@@ -10,9 +14,9 @@ windows have had real two-sided books from day one, so the identical
 model-free rule -- buy whichever side is the favourite when its real ask sits
 in a band -- can be tested directly at a tradable price, no model required.
 
-**Stated prior: NULL.** These are 5-minute markets, a latency game, observed
-every 15s, with a crypto fee 7x the weather fee. The test is cheap and
-decisive, not likely to pay.
+**Stated prior: NULL.** These are low-frequency markets, a latency game,
+observed every 15s, with a crypto fee 7x the weather fee. The test is cheap
+and decisive, not likely to pay.
 
 Isolation: opens the cryptoedge DB READ-ONLY (``file:...?mode=ro``) and never
 writes to it. This module places no orders and is structurally incapable of
@@ -24,7 +28,7 @@ cursor -- it never materializes more than one window's quotes in memory, and
 never loads the DB whole.
 
 One look: ``run()`` refuses to print a verdict below
-``MIN_PRIMARY_TRADED_WINDOWS`` primary (BTC) traded windows -- progress only.
+``MIN_PRIMARY_TRADED_WINDOWS`` primary (BTC or ETH) traded windows -- progress only.
 """
 from __future__ import annotations
 
@@ -40,12 +44,31 @@ import numpy as np
 
 log = logging.getLogger("cryptoedge.favourite_eval")
 
-# --- fixed by the pre-registration (issue #1598) -- DO NOT RETUNE ---------
+# --- fixed by pre-registrations -- DO NOT RETUNE ------
 
-T0_CF = "2026-12-26T09:22:39+00:00"
-T0_CF_MS = int(datetime.fromisoformat(T0_CF).timestamp() * 1000)
+# CF1: issue #1598, fixed at 2026-12-26T09:22:39Z
+T0_CF1 = "2026-12-26T09:22:39+00:00"
+T0_CF1_MS = int(datetime.fromisoformat(T0_CF1).timestamp() * 1000)
+WINDOW_MIN_CF1 = 5
+BOOTSTRAP_SEED_CF1 = 1090
+STS_BUCKETS_CF1 = (
+    ("<120s", lambda s: s < 120),
+    ("120-180s", lambda s: 120 <= s < 180),
+    (">=180s", lambda s: s >= 180),
+)
 
-WINDOW_MIN = 5
+# CF2: issue #1609, fixed at 2026-12-29T10:46:29Z
+T0_CF2 = "2026-12-29T10:46:29+00:00"
+T0_CF2_MS = int(datetime.fromisoformat(T0_CF2).timestamp() * 1000)
+WINDOW_MIN_CF2 = 15
+BOOTSTRAP_SEED_CF2 = 1091
+STS_BUCKETS_CF2 = (
+    ("<180s", lambda s: s < 180),
+    ("180-480s", lambda s: 180 <= s < 480),
+    (">=480s", lambda s: s >= 480),
+)
+
+# Shared across variants
 PRIMARY_ASSET = "btc"
 REPLICATION_ASSET = "eth"
 
@@ -55,13 +78,40 @@ FEE_RATE = 0.07                # crypto schedule (cryptoedge/PREREGISTRATION.md)
 
 MIN_PRIMARY_TRADED_WINDOWS = 1000   # the power bar -- the one look
 BOOTSTRAP_N = 10000
-BOOTSTRAP_SEED = 1090
 
-STS_BUCKETS = (
-    ("<120s", lambda s: s < 120),
-    ("120-180s", lambda s: 120 <= s < 180),
-    (">=180s", lambda s: s >= 180),
-)
+# For backward compatibility with CF1 as the original default
+T0_CF = T0_CF1
+T0_CF_MS = T0_CF1_MS
+WINDOW_MIN = WINDOW_MIN_CF1
+BOOTSTRAP_SEED = BOOTSTRAP_SEED_CF1
+STS_BUCKETS = STS_BUCKETS_CF1
+
+
+def get_variant_config(variant: str = "cf1") -> dict:
+    """Return configuration dict for the given variant.
+
+    Args:
+        variant: "cf1" or "cf2"
+
+    Returns:
+        dict with keys: t0_ms, window_min, bootstrap_seed, sts_buckets
+    """
+    if variant == "cf1":
+        return {
+            "t0_ms": T0_CF1_MS,
+            "window_min": WINDOW_MIN_CF1,
+            "bootstrap_seed": BOOTSTRAP_SEED_CF1,
+            "sts_buckets": STS_BUCKETS_CF1,
+        }
+    elif variant == "cf2":
+        return {
+            "t0_ms": T0_CF2_MS,
+            "window_min": WINDOW_MIN_CF2,
+            "bootstrap_seed": BOOTSTRAP_SEED_CF2,
+            "sts_buckets": STS_BUCKETS_CF2,
+        }
+    else:
+        raise ValueError(f"Unknown variant: {variant}")
 
 
 def connect_ro(db_path) -> sqlite3.Connection:
@@ -162,8 +212,16 @@ def evaluate_population(con, asset, window_min=WINDOW_MIN, t0_cf_ms=T0_CF_MS):
             "skipped_both": skipped_both, "traded": traded}
 
 
-def bootstrap_mean_p5(values, n=BOOTSTRAP_N, seed=BOOTSTRAP_SEED):
-    """Bootstrap over WINDOWS (the independent unit). Returns (mean, p5)."""
+def bootstrap_mean_p5(values, n=BOOTSTRAP_N, seed=None):
+    """Bootstrap over WINDOWS (the independent unit). Returns (mean, p5).
+
+    Args:
+        values: array of payoff values
+        n: number of resamples (default: 10,000)
+        seed: random seed (default: use BOOTSTRAP_SEED for backward compat)
+    """
+    if seed is None:
+        seed = BOOTSTRAP_SEED
     arr = np.asarray(values, dtype=float)
     if arr.size == 0:
         return float("nan"), float("nan")
@@ -173,20 +231,20 @@ def bootstrap_mean_p5(values, n=BOOTSTRAP_N, seed=BOOTSTRAP_SEED):
     return float(arr.mean()), float(np.percentile(means, 5))
 
 
-def sts_bucket_report(traded):
+def sts_bucket_report(traded, sts_buckets=STS_BUCKETS):
     out = []
-    for label, pred in STS_BUCKETS:
+    for label, pred in sts_buckets:
         bucket = [t["payoff"] for t in traded if pred(t["sts"])]
         mean = float(np.mean(bucket)) if bucket else float("nan")
         out.append((label, len(bucket), mean))
     return out
 
 
-def print_descriptive(pop):
+def print_descriptive(pop, window_min=WINDOW_MIN, sts_buckets=STS_BUCKETS):
     traded = pop["traded"]
     n_traded = len(traded)
     considered = pop["considered"]
-    print(f"\n=== {pop['asset'].upper()} {WINDOW_MIN}m -- descriptive ===")
+    print(f"\n=== {pop['asset'].upper()} {window_min}m -- descriptive ===")
     print(f"  windows considered            : {considered}")
     share_no_poll = (pop["no_poll"] / considered) if considered else float("nan")
     share_both = (pop["skipped_both"] / considered) if considered else float("nan")
@@ -199,15 +257,23 @@ def print_descriptive(pop):
         print(f"  win rate                       : {win_rate:.4f}")
         print(f"  mean real ask                  : {mean_ask:.4f}")
         print("  ROI by seconds_to_settlement at entry:")
-        for label, n, mean in sts_bucket_report(traded):
+        for label, n, mean in sts_bucket_report(traded, sts_buckets):
             print(f"    {label:>9}: n={n:5d}  mean payoff={mean:+.4f}")
 
 
-def run(db_path) -> int:
-    """Run CF1. Prints a verdict only once the power bar is cleared."""
+def run(db_path, variant: str = "cf1") -> int:
+    """Run CF1 or CF2. Prints a verdict only once the power bar is cleared.
+
+    Args:
+        db_path: path to cryptoedge.db
+        variant: "cf1" or "cf2" (default: "cf1")
+    """
+    cfg = get_variant_config(variant)
     con = connect_ro(db_path)
     try:
-        primary = evaluate_population(con, PRIMARY_ASSET)
+        primary = evaluate_population(
+            con, PRIMARY_ASSET, window_min=cfg["window_min"],
+            t0_cf_ms=cfg["t0_ms"])
         n_traded = len(primary["traded"])
         print(f"primary ({PRIMARY_ASSET}) traded windows: {n_traded} "
               f"(bar: >= {MIN_PRIMARY_TRADED_WINDOWS})")
@@ -217,17 +283,22 @@ def run(db_path) -> int:
                   "Keep collecting.")
             return 0
 
-        replication = evaluate_population(con, REPLICATION_ASSET)
+        replication = evaluate_population(
+            con, REPLICATION_ASSET, window_min=cfg["window_min"],
+            t0_cf_ms=cfg["t0_ms"])
         primary_mean, primary_p5 = bootstrap_mean_p5(
-            [t["payoff"] for t in primary["traded"]])
+            [t["payoff"] for t in primary["traded"]],
+            seed=cfg["bootstrap_seed"])
         repl_mean, _repl_p5 = bootstrap_mean_p5(
-            [t["payoff"] for t in replication["traded"]])
+            [t["payoff"] for t in replication["traded"]],
+            seed=cfg["bootstrap_seed"])
 
         eligible = (primary_mean > 0 and primary_p5 > 0 and
                     not np.isnan(repl_mean) and repl_mean > 0)
         verdict = "ELIGIBLE" if eligible else "DROP"
 
-        print("\n=== CF1 VERDICT ===")
+        variant_upper = variant.upper()
+        print(f"\n=== {variant_upper} VERDICT ===")
         print(f"  primary ({PRIMARY_ASSET}) mean payoff       : {primary_mean:+.4f}")
         print(f"  primary ({PRIMARY_ASSET}) bootstrap p5       : {primary_p5:+.4f}")
         print(f"  replication ({REPLICATION_ASSET}) mean payoff: {repl_mean:+.4f} "
@@ -238,8 +309,10 @@ def run(db_path) -> int:
                   " trading is a separate owner decision that must first address"
                   " execution latency.")
 
-        print_descriptive(primary)
-        print_descriptive(replication)
+        print_descriptive(primary, window_min=cfg["window_min"],
+                          sts_buckets=cfg["sts_buckets"])
+        print_descriptive(replication, window_min=cfg["window_min"],
+                          sts_buckets=cfg["sts_buckets"])
     finally:
         con.close()
     return 0
@@ -248,9 +321,11 @@ def run(db_path) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--db", default="data/cryptoedge.db")
+    ap.add_argument("--variant", choices=["cf1", "cf2"], default="cf1",
+                    help="Pre-registration variant: cf1 (default) or cf2")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="%(message)s")
-    return run(a.db)
+    return run(a.db, variant=a.variant)
 
 
 if __name__ == "__main__":

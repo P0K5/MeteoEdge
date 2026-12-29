@@ -1,4 +1,4 @@
-"""Unit tests for cryptoedge/favourite_eval.py (issue #1598, CF1).
+"""Unit tests for cryptoedge/favourite_eval.py (issues #1598 CF1, #1609 CF2).
 
 Placed in ``src/tests`` -- NOT ``cryptoedge/tests`` -- because
 ``.github/workflows/ci.yml`` runs only ``pytest src/tests`` and
@@ -7,8 +7,7 @@ never executes in CI (team profile, "Test conventions").
 
 All fixtures here are SYNTHETIC, built in this file. None of these tests opens
 or inspects the real cryptoedge database or any favourite-side outcome in real
-collected data (task brief for #1598: develop and verify against synthetic
-fixtures only).
+collected data (task brief: develop and verify against synthetic fixtures only).
 """
 from __future__ import annotations
 
@@ -136,30 +135,6 @@ def test_payoff_hand_computed_loss():
 # DB-level: T0_CF exclusion and the below-threshold guard
 # ---------------------------------------------------------------------------
 
-def _seed_window(con, slug, asset, window_end_ms, resolved_up, quote_rows):
-    """quote_rows: list of (poll_ts, sts, bid, ask)."""
-    con.execute(
-        "INSERT OR REPLACE INTO resolutions"
-        " (slug, asset, window_min, window_start_ms, window_end_ms,"
-        "  resolved_up, source, resolved_at)"
-        " VALUES (?,?,?,?,?,?,?,?)",
-        (slug, asset, 5, window_end_ms - 5 * 60 * 1000, window_end_ms,
-         resolved_up, "gamma", "2026-12-26T00:00:00+00:00"))
-    for i, (poll_ts, sts, bid, ask) in enumerate(quote_rows):
-        con.execute(
-            "INSERT OR IGNORE INTO quotes"
-            " (poll_ts, slug, asset, window_min, market_id, window_start_ms,"
-            "  window_end_ms, seconds_to_settlement, best_bid, best_ask,"
-            "  spread, price_up, price_down, liquidity, volume, token_up,"
-            "  token_down)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (poll_ts, slug, asset, 5, f"mkt-{slug}",
-             window_end_ms - 5 * 60 * 1000, window_end_ms, sts, bid, ask,
-             (ask - bid) if (ask and bid) else None, None, None, 10000.0,
-             100.0, "tok-up", "tok-down"))
-    con.commit()
-
-
 def test_windows_ending_before_t0_cf_are_excluded(tmp_path):
     con = cdb.connect(tmp_path / "ce.db")
     # ends well BEFORE T0_CF -- must be excluded
@@ -228,3 +203,172 @@ def test_connect_ro_refuses_to_write(tmp_path):
             ro.execute("INSERT INTO poll_runs VALUES ('x', 0, 0, '')")
     finally:
         ro.close()
+
+
+# ---------------------------------------------------------------------------
+# CF2 Variant -- 15-minute windows with CF2-specific parameters
+# ---------------------------------------------------------------------------
+
+def test_get_variant_config_cf1():
+    cfg = fe.get_variant_config("cf1")
+    assert cfg["t0_ms"] == fe.T0_CF1_MS
+    assert cfg["window_min"] == 5
+    assert cfg["bootstrap_seed"] == 1090
+    assert len(cfg["sts_buckets"]) == 3
+
+
+def test_get_variant_config_cf2():
+    cfg = fe.get_variant_config("cf2")
+    assert cfg["t0_ms"] == fe.T0_CF2_MS
+    assert cfg["window_min"] == 15
+    assert cfg["bootstrap_seed"] == 1091
+    assert len(cfg["sts_buckets"]) == 3
+    # Verify CF2 buckets are different from CF1
+    assert cfg["sts_buckets"] != fe.STS_BUCKETS_CF1
+
+
+def test_get_variant_config_invalid():
+    with pytest.raises(ValueError, match="Unknown variant"):
+        fe.get_variant_config("cf3")
+
+
+def test_cf2_filters_to_15minute_windows(tmp_path):
+    con = cdb.connect(tmp_path / "ce.db")
+    # Seed 5-minute windows well before CF1 (should NOT be in CF1 results)
+    _seed_window(con, "btc-5m-before", "btc", fe.T0_CF1_MS - 10_000_000, 1,
+                 [("t0", 200, 0.70, 0.85)], window_min=5)
+    # Seed 15-minute windows after CF2 (should be in CF2 results)
+    _seed_window(con, "btc-15m-after", "btc", fe.T0_CF2_MS + 10_000_000, 1,
+                 [("t0", 200, 0.70, 0.85)], window_min=15)
+    con.close()
+
+    ro = fe.connect_ro(tmp_path / "ce.db")
+    try:
+        # CF1 should NOT find any window (5m one is before T0_CF1)
+        pop_cf1 = fe.evaluate_population(ro, "btc", window_min=5, t0_cf_ms=fe.T0_CF1_MS)
+        assert pop_cf1["considered"] == 0
+
+        # CF2 should find only the 15-minute window
+        pop_cf2 = fe.evaluate_population(ro, "btc", window_min=15, t0_cf_ms=fe.T0_CF2_MS)
+        assert pop_cf2["considered"] == 1
+        assert pop_cf2["traded"][0]["side"] == "up"
+    finally:
+        ro.close()
+
+
+def test_cf2_buckets_are_different_from_cf1():
+    # CF1: <120s, 120-180s, >=180s
+    # CF2: <180s, 180-480s, >=480s
+    cfg_cf1 = fe.get_variant_config("cf1")
+    cfg_cf2 = fe.get_variant_config("cf2")
+
+    # Create a sample trade with 300 seconds
+    sample = [{"payoff": 0.1, "sts": 300}]
+
+    # In CF1, 300s would be in the >=180s bucket
+    report_cf1 = fe.sts_bucket_report(sample, sts_buckets=cfg_cf1["sts_buckets"])
+    # In CF2, 300s would be in the 180-480s bucket
+    report_cf2 = fe.sts_bucket_report(sample, sts_buckets=cfg_cf2["sts_buckets"])
+
+    # Both should have only 1 trade, but in different buckets
+    assert sum(n for _, n, _ in report_cf1) == 1
+    assert sum(n for _, n, _ in report_cf2) == 1
+    # Bucket labels should be different
+    cf1_labels = tuple(label for label, _, _ in report_cf1)
+    cf2_labels = tuple(label for label, _, _ in report_cf2)
+    assert cf1_labels != cf2_labels
+
+
+def test_cf2_uses_seed_1091():
+    """Verify CF2 uses seed 1091 (while CF1 uses 1090)."""
+    cfg_cf1 = fe.get_variant_config("cf1")
+    cfg_cf2 = fe.get_variant_config("cf2")
+
+    # CF1 should use seed 1090
+    assert cfg_cf1["bootstrap_seed"] == 1090
+    # CF2 should use seed 1091
+    assert cfg_cf2["bootstrap_seed"] == 1091
+
+
+def test_cf2_run_does_not_print_verdict_below_threshold(tmp_path, capsys, monkeypatch):
+    # Same as CF1 -- below the power bar, no verdict
+    monkeypatch.setattr(fe, "MIN_PRIMARY_TRADED_WINDOWS", 10)
+
+    con = cdb.connect(tmp_path / "ce.db")
+    for i in range(5):
+        _seed_window(con, f"btc-{i}", "btc", fe.T0_CF2_MS + 10_000_000 + i, 1,
+                     [("t0", 200, 0.70, 0.85)], window_min=15)
+    con.close()
+
+    rc = fe.run(str(tmp_path / "ce.db"), variant="cf2")
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "UNDERPOWERED" in out
+    assert "=== CF2 VERDICT ===" not in out
+
+
+def test_cf2_run_prints_verdict_above_threshold(tmp_path, capsys, monkeypatch):
+    # Above the power bar, should print CF2 VERDICT
+    monkeypatch.setattr(fe, "MIN_PRIMARY_TRADED_WINDOWS", 10)
+
+    con = cdb.connect(tmp_path / "ce.db")
+    for i in range(10):
+        _seed_window(con, f"btc-{i}", "btc", fe.T0_CF2_MS + 10_000_000 + i, 1,
+                     [("t0", 200, 0.70, 0.85)], window_min=15)
+    for i in range(10):
+        _seed_window(con, f"eth-{i}", "eth", fe.T0_CF2_MS + 10_000_000 + i, 1,
+                     [("t0", 200, 0.70, 0.85)], window_min=15)
+    con.close()
+
+    rc = fe.run(str(tmp_path / "ce.db"), variant="cf2")
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "=== CF2 VERDICT ===" in out
+    assert "VERDICT: ELIGIBLE" in out
+
+
+def test_cf1_default_behavior_unchanged(tmp_path, capsys, monkeypatch):
+    # Calling run() without variant should use CF1 and produce "CF1 VERDICT"
+    monkeypatch.setattr(fe, "MIN_PRIMARY_TRADED_WINDOWS", 10)
+
+    con = cdb.connect(tmp_path / "ce.db")
+    for i in range(10):
+        _seed_window(con, f"btc-{i}", "btc", fe.T0_CF1_MS + 10_000_000 + i, 1,
+                     [("t0", 200, 0.70, 0.85)], window_min=5)
+    for i in range(10):
+        _seed_window(con, f"eth-{i}", "eth", fe.T0_CF1_MS + 10_000_000 + i, 1,
+                     [("t0", 200, 0.70, 0.85)], window_min=5)
+    con.close()
+
+    rc = fe.run(str(tmp_path / "ce.db"))  # No variant specified
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "=== CF1 VERDICT ===" in out
+
+
+# ---------------------------------------------------------------------------
+# Helper: extend _seed_window to support variable window_min
+# ---------------------------------------------------------------------------
+
+def _seed_window(con, slug, asset, window_end_ms, resolved_up, quote_rows, window_min=5):
+    """quote_rows: list of (poll_ts, sts, bid, ask)."""
+    con.execute(
+        "INSERT OR REPLACE INTO resolutions"
+        " (slug, asset, window_min, window_start_ms, window_end_ms,"
+        "  resolved_up, source, resolved_at)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (slug, asset, window_min, window_end_ms - window_min * 60 * 1000, window_end_ms,
+         resolved_up, "gamma", "2026-12-26T00:00:00+00:00"))
+    for i, (poll_ts, sts, bid, ask) in enumerate(quote_rows):
+        con.execute(
+            "INSERT OR IGNORE INTO quotes"
+            " (poll_ts, slug, asset, window_min, market_id, window_start_ms,"
+            "  window_end_ms, seconds_to_settlement, best_bid, best_ask,"
+            "  spread, price_up, price_down, liquidity, volume, token_up,"
+            "  token_down)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (poll_ts, slug, asset, window_min, f"mkt-{slug}",
+             window_end_ms - window_min * 60 * 1000, window_end_ms, sts, bid, ask,
+             (ask - bid) if (ask and bid) else None, None, None, 10000.0,
+             100.0, "tok-up", "tok-down"))
+    con.commit()
