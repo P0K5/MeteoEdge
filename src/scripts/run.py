@@ -32,6 +32,7 @@ from src.config import (
 )
 from src.data.db import Database
 from src.data.polymarket import get_weather_markets, fetch_orderbooks_batch
+from src.http_client import json_cache_size
 from src.data.taf_collector import TafCollector
 from src.data.collectors.jma_ameidas import JmaAmedasCollector
 from src.data.collectors.amos import AmosCollector
@@ -78,14 +79,18 @@ _PROCESS_START_MONOTONIC: float = time.monotonic()
 
 
 def _log_rss_and_uptime() -> None:
-    """Log process RSS (MB) and uptime (s) once per poll (issue #1605).
+    """Log process RSS (MB), uptime (s), and the JSON response cache's entry
+    count once per poll (issues #1605, #1607).
 
-    This is the measurement that proves or disproves the httpx-client-reuse
-    fix: RSS should stop climbing ~60-75 MB/hour once the per-request TLS
-    context churn is gone. Reads ``/proc/self/status`` directly (Linux only,
-    no psutil dependency) and must never raise -- on any error (missing
-    /proc, unreadable file, unexpected format) this silently skips the log
-    line rather than disturbing the rest of the poll.
+    RSS/uptime is the measurement that proves or disproves the
+    httpx-client-reuse fix: RSS should stop climbing ~60-75 MB/hour once the
+    per-request TLS context churn is gone. ``json_cache_entries`` is the
+    equivalent proof for #1607's cache-eviction fix -- it should stay well
+    under the cache's hard cap rather than growing with every cursor-paginated
+    page ever seen. Reads ``/proc/self/status`` directly (Linux only, no
+    psutil dependency) and must never raise -- on any error (missing /proc,
+    unreadable file, unexpected format) this silently skips the log line
+    rather than disturbing the rest of the poll.
     """
     try:
         rss_mb = None
@@ -98,7 +103,10 @@ def _log_rss_and_uptime() -> None:
         if rss_mb is None:
             return
         uptime_s = time.monotonic() - _PROCESS_START_MONOTONIC
-        log.info("[run] RSS=%.1fMB uptime=%.0fs", rss_mb, uptime_s)
+        log.info(
+            "[run] RSS=%.1fMB uptime=%.0fs json_cache_entries=%d",
+            rss_mb, uptime_s, json_cache_size(),
+        )
     except Exception:
         pass
 

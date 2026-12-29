@@ -209,7 +209,7 @@ sudo journalctl -u meteoedge-nightly-restart.service -n 20  # confirm "restarted
 systemctl show meteoedge.service -p NRestarts              # re-check after a few nights (see judgment-call note above) that this hasn't climbed by ~1/night
 ```
 
-### Per-poll RSS/uptime log line (issue #1605)
+### Per-poll RSS/uptime log line (issues #1605, #1607)
 
 A 30-min `memray` capture of the live process found the leak above is not an
 object leak -- it's glibc heap fragmentation from `fetch()` building a brand
@@ -218,20 +218,35 @@ single HTTP request (87% of all allocations). `src/http_client.py::fetch()`
 and `src/data/polymarket.py::fetch_books_batch()` now reuse one long-lived
 `httpx.Client` per thread (`threading.local()`) instead.
 
+A second, separate mechanism (issue #1607) was found after #1605 landed: RSS
+still grew in bursty single-poll steps. `src/http_client.py::cached_fetch_json()`
+keys its in-memory `_json_cache` by URL and never evicted it -- cursor-paginated
+callers (Polymarket's `/markets/keyset`, walked via `after_cursor`) build a new
+URL on every page as the cursor changes between polls, so a whole parsed page
+was retained forever for every cursor ever seen. The cache now evicts entries
+expired longer than a stale grace period (`CACHE_STALE_GRACE_MINUTES`, default
+1h -- the existing "serve stale on fetch error" behaviour still works inside
+it) on every write, and enforces a hard cap (`CACHE_MAX_ENTRIES`, default 500),
+evicting the oldest-expiring entries first.
+
 Each `poll_once()` (`src/scripts/run.py`) ends by logging one INFO line:
 
 ```
-[run] RSS=123.4MB uptime=5678s
+[run] RSS=123.4MB uptime=5678s json_cache_entries=42
 ```
 
-read from `/proc/self/status`'s `VmRSS`; it never raises (logs nothing if
-`/proc` is unreadable). This is the only proof this fix works -- a
-single-threaded isolated repro did not reproduce the fragmentation, so
-**compare this log's trend over 24-48h post-deploy** against the pre-fix
-~60-75 MB/hour baseline, not a unit test:
+`RSS`/`uptime` are read from `/proc/self/status`'s `VmRSS`; `json_cache_entries`
+is `src/http_client.py::json_cache_size()`, the live entry count of
+`_json_cache`. The line never raises (logs nothing if `/proc` is unreadable).
+This is the only proof these fixes work -- a single-threaded isolated repro
+did not reproduce the #1605 fragmentation, so **compare this log's trend over
+24-48h post-deploy** against the pre-#1605 ~60-75 MB/hour RSS baseline, and
+confirm `json_cache_entries` stays well under 500 rather than climbing with
+every cursor-paginated page ever seen, not a unit test:
 
 ```bash
 journalctl -u meteoedge.service --since "-24h" | grep -oP 'RSS=\K[0-9.]+(?=MB)'
+journalctl -u meteoedge.service --since "-24h" | grep -oP 'json_cache_entries=\K[0-9]+'
 ```
 
 ### Systemd Units

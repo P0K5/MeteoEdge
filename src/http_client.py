@@ -22,6 +22,12 @@ Design decisions:
   most hourly — polling faster is pure noise and burns quota.
 - Polymarket market list (5-min TTL): markets open/close infrequently within
   a single session.
+- cached_fetch_json's `_json_cache` is bounded (issue #1607): entries expired
+  longer than a grace period (default 1h) are evicted on every write, and a
+  hard cap (default 500 entries) evicts the oldest-expiring entries first.
+  Without this, cursor-paginated callers (Polymarket's `/markets/keyset`)
+  that build a new URL on every page walk would retain every page they have
+  ever fetched, forever.
 """
 
 import logging
@@ -233,6 +239,39 @@ class _CacheEntry:
 _json_cache: dict[str, _CacheEntry] = {}
 _cache_lock = threading.Lock()
 
+#: How long past its TTL an entry is kept around purely so a fetch error can
+#: still serve it as a stale fallback (issue #1607). Cursor-paginated callers
+#: (e.g. Polymarket's `/markets/keyset`) build a new URL on every page walk,
+#: so without this grace period `_json_cache` would retain every page it has
+#: ever seen, forever -- the mechanism behind #1607's ~45-55 MB bursty RSS
+#: growth per poll.
+CACHE_STALE_GRACE_MINUTES = 60
+
+#: Hard cap on the number of entries `_json_cache` may hold (issue #1607).
+#: Enforced on every write by evicting the oldest-expiring entries first, so
+#: a pathological burst of distinct URLs (e.g. runaway cursor churn) cannot
+#: grow the cache without bound even within the stale grace period.
+CACHE_MAX_ENTRIES = 500
+
+
+def _evict_locked(now: datetime) -> None:
+    """Evict cache entries past the stale grace period and enforce the hard
+    entry cap. Caller must already hold ``_cache_lock``. Never raises --
+    eviction must not be allowed to break a cache write.
+    """
+    try:
+        stale_cutoff = now - timedelta(minutes=CACHE_STALE_GRACE_MINUTES)
+        for stale_url in [u for u, e in _json_cache.items() if e.expires < stale_cutoff]:
+            del _json_cache[stale_url]
+
+        overflow = len(_json_cache) - CACHE_MAX_ENTRIES
+        if overflow > 0:
+            oldest_expiring = sorted(_json_cache.items(), key=lambda kv: kv[1].expires)
+            for evict_url, _entry in oldest_expiring[:overflow]:
+                _json_cache.pop(evict_url, None)
+    except Exception:
+        log.warning("[cache] eviction failed", exc_info=True)
+
 
 def cached_fetch_json(url: str, ttl_minutes: float = 30) -> Any:
     """GET *url* and return parsed JSON, serving from an in-memory cache
@@ -252,6 +291,7 @@ def cached_fetch_json(url: str, ttl_minutes: float = 30) -> Any:
         expires = now + timedelta(minutes=ttl_minutes)
         with _cache_lock:
             _json_cache[url] = _CacheEntry(value=data, expires=expires)
+            _evict_locked(now)
         return data
     except Exception as exc:
         log.warning("[cache] fetch error for %s: %s", url[:80], exc)
@@ -262,6 +302,14 @@ def cached_fetch_json(url: str, ttl_minutes: float = 30) -> Any:
                 log.info("[cache] serving stale entry for %s", url[:80])
                 return entry.value
         return None
+
+
+def json_cache_size() -> int:
+    """Return the current number of entries held in the JSON response cache
+    (issue #1607) -- exposed so callers like `run.py`'s per-poll RSS log line
+    don't need to reach into the private `_json_cache` dict."""
+    with _cache_lock:
+        return len(_json_cache)
 
 
 def invalidate_cache(url: str) -> None:
